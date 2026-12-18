@@ -1,0 +1,1620 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Article,
+  BookOpenText,
+  BookmarkSimple,
+  CaretLeft,
+  CaretRight,
+  Export,
+  FilePdf,
+  HighlighterCircle,
+  ListBullets,
+  MagnifyingGlass,
+  MagnifyingGlassPlus,
+  Note,
+  SpeakerHigh,
+  Trash,
+  X,
+} from '@phosphor-icons/react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type {
+  Book,
+  Bookmark,
+  Highlight,
+  HighlightColor,
+  ReaderSettings,
+  VocabItem,
+} from '../types';
+import { GlassCircleButton, GlassPill, GlassSheet } from '../components/LiquidGlass';
+import {
+  ReaderAppearanceSheet,
+  ReaderAudioSheet,
+  ReaderSearchSheet,
+  ReaderTocXRaySheet,
+} from '../components/ReaderSheets';
+import { renderFormattedParagraph } from '../lib/bionic';
+import { lookupWord, type WordLookupResult } from '../lib/dictionary';
+import { ambience } from '../lib/ambience';
+import { getPdfBlob } from '../lib/db';
+import { loadPdfFromBlob, renderPdfPage } from '../lib/pdfRenderer';
+
+interface ReaderViewProps {
+  book: Book;
+  initialChapterIndex?: number;
+  initialParagraphIndex?: number;
+  readerSettings: ReaderSettings;
+  wpm: number;
+  highlights: Highlight[];
+  bookmarks: Bookmark[];
+  onClose: () => void;
+  onUpdateBookProgress: (
+    bookId: string,
+    chapterIndex: number,
+    paragraphIndex: number,
+    progress: number,
+    finished?: boolean,
+    extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean }
+  ) => void;
+  onUpdateReaderSettings: (next: ReaderSettings) => void;
+  onAddHighlight: (h: Highlight) => Promise<void>;
+  onDeleteHighlight: (id: string) => Promise<void>;
+  onToggleBookmark: (bm: Bookmark | null, existingId?: string) => Promise<void>;
+  onDeleteBookmark: (id: string) => Promise<void>;
+  onShareQuote: (book: Book, highlight: Highlight) => void;
+  onSaveVocab: (item: VocabItem) => Promise<void>;
+  onOpenSpeedReader: (book: Book, chapterIndex: number, paragraphIndex: number) => void;
+  onAddReadingSeconds: (seconds: number) => void;
+}
+
+const THEME_PALETTES = {
+  paper: { bg: '#FBF7EA', fg: '#1D1B16', muted: '#70685A', isDark: false },
+  white: { bg: '#FFFFFF', fg: '#151517', muted: '#6E6E73', isDark: false },
+  sepia: { bg: '#EFE3CE', fg: '#2C2117', muted: '#7B6750', isDark: false },
+  slate: { bg: '#1C1C1E', fg: '#EBEBF0', muted: '#9A9AA2', isDark: true },
+  oled: { bg: '#000000', fg: '#DCDCE2', muted: '#8E8E93', isDark: true },
+};
+
+const FONT_FAMILIES = {
+  newsreader: 'var(--font-book-serif)',
+  literata: 'var(--font-book-literata)',
+  sans: 'var(--font-book-sans)',
+  dyslexic: 'var(--font-book-dyslexic)',
+  mono: 'var(--font-book-mono)',
+};
+
+const HIGHLIGHT_DOTS: { color: HighlightColor; hex: string }[] = [
+  { color: 'yellow', hex: '#FACC15' },
+  { color: 'green', hex: '#22C55E' },
+  { color: 'cyan', hex: '#38BDF8' },
+  { color: 'purple', hex: '#A855F7' },
+  { color: 'pink', hex: '#FB7185' },
+];
+
+interface SelectionDraft {
+  chapterIndex: number;
+  paragraphIndex: number;
+  startOffset: number;
+  endOffset: number;
+  text: string;
+}
+
+function getParagraphOffset(paraEl: HTMLElement, targetNode: Node, targetOffset: number): number {
+  const walker = document.createTreeWalker(paraEl, NodeFilter.SHOW_TEXT);
+  let total = 0;
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    if (node === targetNode) {
+      return total + targetOffset;
+    }
+    total += node.textContent?.length || 0;
+  }
+  return total;
+}
+
+export const ReaderView: React.FC<ReaderViewProps> = ({
+  book,
+  initialChapterIndex,
+  initialParagraphIndex,
+  readerSettings,
+  wpm,
+  highlights,
+  bookmarks,
+  onClose,
+  onUpdateBookProgress,
+  onUpdateReaderSettings,
+  onAddHighlight,
+  onDeleteHighlight,
+  onToggleBookmark,
+  onDeleteBookmark,
+  onShareQuote,
+  onSaveVocab,
+  onOpenSpeedReader,
+  onAddReadingSeconds,
+}) => {
+  const [chapterIndex, setChapterIndex] = useState(
+    Math.min(book.chapters.length - 1, initialChapterIndex ?? book.currentChapterIndex ?? 0)
+  );
+  const [localPage, setLocalPage] = useState(0);
+  const [chapterTotalPages, setChapterTotalPages] = useState(1);
+  const [jumpTarget, setJumpTarget] = useState<number | 'last' | null>(
+    initialParagraphIndex ?? book.currentParagraphIndex ?? 0
+  );
+
+  // Original PDF rendering state
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [pdfOriginalMode, setPdfOriginalMode] = useState(Boolean(book.preferOriginalPdf));
+  const [pdfPage, setPdfPage] = useState(Math.max(1, book.currentPdfPage || 1));
+  const [pdfZoom, setPdfZoom] = useState<1 | 1.4>(1);
+  const [pdfRendering, setPdfRendering] = useState(false);
+
+  // Chrome & Modals
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [footerStatMode, setFooterStatMode] = useState<'pages' | 'chTime' | 'bookTime'>('pages');
+  const [showAppearance, setShowAppearance] = useState(false);
+  const [showToc, setShowToc] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showAudio, setShowAudio] = useState(false);
+  const [showQuickNote, setShowQuickNote] = useState(false);
+
+  // Highlighting, Notes & Dictionary
+  const [selectionDraft, setSelectionDraft] = useState<SelectionDraft | null>(null);
+  const [editingHighlight, setEditingHighlight] = useState<Highlight | null>(null);
+  const [noteComposerFor, setNoteComposerFor] = useState<Highlight | null>(null);
+  const [noteText, setNoteText] = useState('');
+  const [quickNoteText, setQuickNoteText] = useState('');
+  const [focusedParaIndex, setFocusedParaIndex] = useState<number | null>(null);
+
+  const [dictLoading, setDictLoading] = useState(false);
+  const [dictResult, setDictResult] = useState<WordLookupResult | null>(null);
+  const [vocabSavedMsg, setVocabSavedMsg] = useState(false);
+
+  // Scrubber & Swipe
+  const [viewportWidth, setViewportWidth] = useState(390);
+  const [dragDeltaX, setDragDeltaX] = useState(0);
+  const [isSwiping, setIsSwiping] = useState(false);
+  const [scrubRatio, setScrubRatio] = useState<number | null>(null);
+
+  // TTS Audiobook Narrator
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speakingParaIndex, setSpeakingParaIndex] = useState<number | null>(null);
+  const [speechRate, setSpeechRate] = useState(1.0);
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [selectedVoiceUri, setSelectedVoiceUri] = useState('');
+  const [sleepMinutesLeft, setSleepMinutesLeft] = useState<number | null>(null);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const columnsRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const ttsActiveRef = useRef(false);
+  const hasMeasuredRef = useRef(false);
+  const hasInteractedRef = useRef(false);
+  const scrollParaRef = useRef<number>(initialParagraphIndex ?? book.currentParagraphIndex ?? 0);
+
+  const palette = THEME_PALETTES[readerSettings.theme];
+  const chapter = book.chapters[chapterIndex] || book.chapters[0];
+  const marginPx =
+    readerSettings.margin === 'compact' ? 18 : readerSettings.margin === 'wide' ? 34 : 25;
+
+  // Load raw PDF blob if this is an imported PDF
+  useEffect(() => {
+    let active = true;
+    if (book.sourceType !== 'pdf') return;
+    getPdfBlob(book.id)
+      .then((blob) => {
+        if (!blob || !active) return null;
+        return loadPdfFromBlob(blob);
+      })
+      .then((doc) => {
+        if (doc && active) setPdfDoc(doc);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [book.id, book.sourceType]);
+
+  // Render current PDF page in Original PDF Mode
+  useEffect(() => {
+    if (!pdfOriginalMode || !pdfDoc || !pdfCanvasRef.current) return;
+    let cancelled = false;
+    setPdfRendering(true);
+    const targetW = Math.min(640, Math.max(260, viewportWidth - 20)) * pdfZoom;
+    renderPdfPage(pdfDoc, pdfPage, pdfCanvasRef.current, targetW)
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setPdfRendering(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfOriginalMode, pdfDoc, pdfPage, viewportWidth, pdfZoom]);
+
+  const chapterWordCounts = useMemo(
+    () =>
+      book.chapters.map((ch) =>
+        Math.max(
+          40,
+          ch.paragraphs.reduce((acc, p) => acc + p.split(/\s+/).filter(Boolean).length, 0)
+        )
+      ),
+    [book.chapters]
+  );
+
+  const baseWordsPerPage = useMemo(() => {
+    const scale = Math.pow(18 / readerSettings.fontSize, 1.35) * (1.62 / readerSettings.lineHeight);
+    return Math.max(120, Math.round(354 * scale));
+  }, [readerSettings.fontSize, readerSettings.lineHeight]);
+
+  const estimatedChapterPages = useMemo(() => {
+    return chapterWordCounts.map((words, idx) => {
+      if (idx === chapterIndex && readerSettings.mode === 'paginated') {
+        return Math.max(1, chapterTotalPages);
+      }
+      return Math.max(1, Math.round(words / baseWordsPerPage));
+    });
+  }, [chapterWordCounts, chapterIndex, chapterTotalPages, baseWordsPerPage, readerSettings.mode]);
+
+  const totalBookPages = useMemo(() => {
+    if (pdfOriginalMode && (pdfDoc || book.pdfTotalPages)) {
+      return pdfDoc?.numPages || book.pdfTotalPages || 1;
+    }
+    return estimatedChapterPages.reduce((a, b) => a + b, 0);
+  }, [pdfOriginalMode, pdfDoc, book.pdfTotalPages, estimatedChapterPages]);
+
+  const pagesBeforeChapter = useMemo(
+    () => estimatedChapterPages.slice(0, chapterIndex).reduce((a, b) => a + b, 0),
+    [estimatedChapterPages, chapterIndex]
+  );
+
+  const globalPage = pdfOriginalMode
+    ? pdfPage
+    : Math.min(totalBookPages, pagesBeforeChapter + localPage + 1);
+  const bookPercent = Math.min(100, Math.round((globalPage / Math.max(1, totalBookPages)) * 100));
+  const pagesLeftInChapter = pdfOriginalMode
+    ? Math.max(0, totalBookPages - pdfPage)
+    : Math.max(0, chapterTotalPages - 1 - localPage);
+  const currentPageLabel = `Page ${globalPage}`;
+
+  const bookHighlights = useMemo(
+    () => highlights.filter((h) => h.bookId === book.id),
+    [highlights, book.id]
+  );
+
+  const chapterHighlightsByPara = useMemo(() => {
+    const map = new Map<number, Highlight[]>();
+    bookHighlights
+      .filter((h) => h.chapterIndex === chapterIndex)
+      .forEach((h) => {
+        const list = map.get(h.paragraphIndex) || [];
+        list.push(h);
+        map.set(h.paragraphIndex, list);
+      });
+    return map;
+  }, [bookHighlights, chapterIndex]);
+
+  const bookBookmarks = useMemo(
+    () => bookmarks.filter((b) => b.bookId === book.id),
+    [bookmarks, book.id]
+  );
+
+  // Measure viewport width dynamically
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 0) setViewportWidth(w);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Re-measure CSS column count & apply jumpTarget
+  useEffect(() => {
+    if (pdfOriginalMode || readerSettings.mode !== 'paginated') return;
+    const colEl = columnsRef.current;
+    if (!colEl || viewportWidth <= 0) return;
+
+    const raf = requestAnimationFrame(() => {
+      const sw = colEl.scrollWidth;
+      const pages = Math.max(1, Math.round(sw / viewportWidth));
+      setChapterTotalPages(pages);
+
+      if (jumpTarget === 'last') {
+        setLocalPage(Math.max(0, pages - 1));
+        setJumpTarget(null);
+      } else if (typeof jumpTarget === 'number') {
+        const pEl = colEl.querySelector(`[data-para-index="${jumpTarget}"]`) as HTMLElement | null;
+        if (pEl) {
+          const baseRect = colEl.getBoundingClientRect();
+          const pRect = pEl.getBoundingClientRect();
+          const rawLeft = pRect.left - baseRect.left;
+          const targetP = Math.max(0, Math.min(pages - 1, Math.floor(rawLeft / viewportWidth)));
+          setLocalPage(targetP);
+        } else {
+          setLocalPage((lp) => Math.min(lp, pages - 1));
+        }
+        setJumpTarget(null);
+      } else {
+        setLocalPage((lp) => Math.min(lp, pages - 1));
+      }
+      hasMeasuredRef.current = true;
+    });
+
+    return () => cancelAnimationFrame(raf);
+  }, [
+    pdfOriginalMode,
+    chapterIndex,
+    viewportWidth,
+    readerSettings.fontSize,
+    readerSettings.lineHeight,
+    readerSettings.font,
+    readerSettings.margin,
+    readerSettings.mode,
+    readerSettings.bionicReading,
+    jumpTarget,
+  ]);
+
+  // Restore scroll position when opening in scroll mode
+  useEffect(() => {
+    if (pdfOriginalMode || readerSettings.mode !== 'scroll') return;
+    const container = scrollRef.current;
+    if (!container) return;
+    if (typeof jumpTarget === 'number') {
+      const raf = requestAnimationFrame(() => {
+        const el = container.querySelector(`[data-para-index="${jumpTarget}"]`) as HTMLElement | null;
+        if (el) {
+          container.scrollTo({ top: Math.max(0, el.offsetTop - 18) });
+          scrollParaRef.current = jumpTarget;
+        }
+        setJumpTarget(null);
+        hasMeasuredRef.current = true;
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    hasMeasuredRef.current = true;
+  }, [pdfOriginalMode, readerSettings.mode, chapterIndex, jumpTarget]);
+
+  // Estimate currently visible paragraph from real DOM layout
+  const estimateCurrentParagraph = useCallback((): number => {
+    if (!chapter) return 0;
+    if (readerSettings.mode === 'scroll') {
+      return Math.min(chapter.paragraphs.length - 1, Math.max(0, scrollParaRef.current));
+    }
+    const colEl = columnsRef.current;
+    if (colEl && viewportWidth > 0) {
+      const baseRect = colEl.getBoundingClientRect();
+      const pageStartLeft = localPage * viewportWidth - 20;
+      const nodes = colEl.querySelectorAll<HTMLElement>('[data-para-index]');
+      for (const el of nodes) {
+        const relLeft = el.getBoundingClientRect().left - baseRect.left;
+        if (relLeft >= pageStartLeft) {
+          return Number(el.dataset.paraIndex) || 0;
+        }
+      }
+    }
+    const ratio = localPage / Math.max(1, chapterTotalPages);
+    return Math.min(
+      chapter.paragraphs.length - 1,
+      Math.max(0, Math.floor(ratio * chapter.paragraphs.length))
+    );
+  }, [chapter, readerSettings.mode, localPage, viewportWidth, chapterTotalPages]);
+
+  const flushProgress = useCallback(() => {
+    if (pdfOriginalMode) {
+      const total = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+      const prog = Math.min(1, pdfPage / total);
+      const isFinished = total > 1 && hasInteractedRef.current && pdfPage >= total;
+      onUpdateBookProgress(book.id, chapterIndex, 0, prog, isFinished || book.finished, {
+        currentPdfPage: pdfPage,
+        preferOriginalPdf: true,
+      });
+      return;
+    }
+
+    if (!hasMeasuredRef.current || jumpTarget !== null) return;
+    const para = estimateCurrentParagraph();
+    const prog = Math.min(1, globalPage / Math.max(1, totalBookPages));
+    const canFinish = (book.chapters.length > 1 || chapterTotalPages > 1) && hasInteractedRef.current;
+    const finished =
+      canFinish &&
+      chapterIndex === book.chapters.length - 1 &&
+      localPage >= chapterTotalPages - 1;
+
+    onUpdateBookProgress(book.id, chapterIndex, para, prog, finished || book.finished, {
+      preferOriginalPdf: false,
+    });
+  }, [
+    pdfOriginalMode,
+    pdfDoc,
+    book.pdfTotalPages,
+    book.id,
+    book.finished,
+    book.chapters.length,
+    pdfPage,
+    chapterIndex,
+    jumpTarget,
+    estimateCurrentParagraph,
+    globalPage,
+    totalBookPages,
+    chapterTotalPages,
+    localPage,
+    onUpdateBookProgress,
+  ]);
+
+  // Save reading progress persistently whenever page/chapter/PDF page settles
+  useEffect(() => {
+    flushProgress();
+  }, [flushProgress]);
+
+  // Flush progress cleanly when app goes background or iOS Safari closes tab
+  useEffect(() => {
+    const handleHide = () => flushProgress();
+    window.addEventListener('pagehide', handleHide);
+    document.addEventListener('visibilitychange', handleHide);
+    return () => {
+      window.removeEventListener('pagehide', handleHide);
+      document.removeEventListener('visibilitychange', handleHide);
+    };
+  }, [flushProgress]);
+
+  // Active reading session timer (ticks every 15s while visible and active)
+  useEffect(() => {
+    const bump = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump);
+    window.addEventListener('keydown', bump);
+
+    const interval = window.setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        (Date.now() - lastActivityRef.current < 90_000 || ttsActiveRef.current)
+      ) {
+        onAddReadingSeconds(15);
+      }
+    }, 15_000);
+
+    return () => {
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      clearInterval(interval);
+    };
+  }, [onAddReadingSeconds]);
+
+  // Load TTS voices cleanly & stop audio on unmount
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      const eng = list.filter((v) => v.lang.startsWith('en'));
+      const chosen = eng.length > 0 ? eng : list;
+      setVoices(chosen);
+      if (!selectedVoiceUri && chosen[0]) {
+        const preferred =
+          chosen.find((v) => /samantha|daniel|ava|allison|natural|enhanced/i.test(v.name)) ||
+          chosen[0];
+        setSelectedVoiceUri(preferred.voiceURI);
+      }
+    };
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+    return () => {
+      window.speechSynthesis.cancel();
+      ambience.stopAll();
+    };
+  }, []);
+
+  // Sleep timer countdown
+  useEffect(() => {
+    if (sleepMinutesLeft === null) return;
+    if (sleepMinutesLeft <= 0) {
+      window.speechSynthesis?.cancel();
+      ttsActiveRef.current = false;
+      setIsSpeaking(false);
+      setSpeakingParaIndex(null);
+      ambience.stopAll();
+      setSleepMinutesLeft(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSleepMinutesLeft((m) => (m === null ? null : m - 1));
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [sleepMinutesLeft]);
+
+  // Navigation helpers
+  const goToPage = useCallback(
+    (nextLocalPage: number) => {
+      lastActivityRef.current = Date.now();
+      hasInteractedRef.current = true;
+      setSelectionDraft(null);
+
+      if (pdfOriginalMode) {
+        const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+        setPdfPage((prev) => {
+          const delta = nextLocalPage - localPage;
+          const step = delta !== 0 ? delta : 1;
+          return Math.max(1, Math.min(maxPdf, prev + step));
+        });
+        return;
+      }
+
+      if (nextLocalPage < 0) {
+        if (chapterIndex > 0) {
+          setJumpTarget('last');
+          setChapterIndex((c) => c - 1);
+        }
+        return;
+      }
+      if (nextLocalPage >= chapterTotalPages) {
+        if (chapterIndex < book.chapters.length - 1) {
+          setJumpTarget(0);
+          setLocalPage(0);
+          setChapterIndex((c) => c + 1);
+        }
+        return;
+      }
+      setLocalPage(nextLocalPage);
+    },
+    [pdfOriginalMode, pdfDoc, book.pdfTotalPages, localPage, chapterIndex, chapterTotalPages, book.chapters.length]
+  );
+
+  // Keyboard navigation
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (showAppearance || showToc || showSearch || showAudio || showQuickNote || noteComposerFor) {
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === ' ') {
+        e.preventDefault();
+        if (pdfOriginalMode) {
+          hasInteractedRef.current = true;
+          const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+          setPdfPage((p) => Math.min(maxPdf, p + 1));
+        } else {
+          goToPage(localPage + 1);
+        }
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (pdfOriginalMode) {
+          hasInteractedRef.current = true;
+          setPdfPage((p) => Math.max(1, p - 1));
+        } else {
+          goToPage(localPage - 1);
+        }
+      } else if (e.key === 'Escape') {
+        flushProgress();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    localPage,
+    goToPage,
+    onClose,
+    flushProgress,
+    pdfOriginalMode,
+    pdfDoc,
+    book.pdfTotalPages,
+    showAppearance,
+    showToc,
+    showSearch,
+    showAudio,
+    showQuickNote,
+    noteComposerFor,
+  ]);
+
+  // Text selection detection for highlighting & dictionary
+  const inspectSelection = useCallback(() => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const text = sel.toString().trim();
+    if (text.length < 2) return;
+
+    const range = sel.getRangeAt(0);
+    let node: Node | null = range.startContainer;
+    while (node && !(node instanceof HTMLElement && node.dataset.paraIndex !== undefined)) {
+      node = node.parentNode;
+    }
+    if (!node || !(node instanceof HTMLElement)) return;
+
+    const paraIndex = Number(node.dataset.paraIndex);
+    const startOffset = getParagraphOffset(node, range.startContainer, range.startOffset);
+    const endOffset = getParagraphOffset(node, range.endContainer, range.endOffset);
+
+    if (endOffset > startOffset) {
+      setSelectionDraft({
+        chapterIndex,
+        paragraphIndex: paraIndex,
+        startOffset,
+        endOffset,
+        text: chapter.paragraphs[paraIndex]?.slice(startOffset, endOffset) || text,
+      });
+    }
+  }, [chapterIndex, chapter]);
+
+  useEffect(() => {
+    const handler = () => setTimeout(inspectSelection, 60);
+    document.addEventListener('selectionchange', handler);
+    return () => document.removeEventListener('selectionchange', handler);
+  }, [inspectSelection]);
+
+  // Scroll-mode visible paragraph tracking
+  const handleScrollContainer = () => {
+    const container = scrollRef.current;
+    if (!container) return;
+    hasInteractedRef.current = true;
+    const topThreshold = container.scrollTop + 36;
+    const paras = container.querySelectorAll<HTMLElement>('[data-para-index]');
+    for (const el of paras) {
+      if (el.offsetTop + el.offsetHeight >= topThreshold) {
+        const pi = Number(el.dataset.paraIndex) || 0;
+        if (pi !== scrollParaRef.current) {
+          scrollParaRef.current = pi;
+          const prog = Math.min(
+            1,
+            (pagesBeforeChapter +
+              Math.max(0, (pi / Math.max(1, chapter.paragraphs.length)) * estimatedChapterPages[chapterIndex])) /
+              Math.max(1, totalBookPages)
+          );
+          onUpdateBookProgress(book.id, chapterIndex, pi, prog, book.finished, {
+            preferOriginalPdf: false,
+          });
+        }
+        break;
+      }
+    }
+  };
+
+  // TTS Playback
+  const speakParagraph = useCallback(
+    (ci: number, pi: number) => {
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const ch = book.chapters[ci];
+      if (!ch) return;
+      const para = ch.paragraphs[pi];
+      if (!para) {
+        if (ci + 1 < book.chapters.length) {
+          setChapterIndex(ci + 1);
+          setJumpTarget(0);
+          speakParagraph(ci + 1, 0);
+        } else {
+          ttsActiveRef.current = false;
+          setIsSpeaking(false);
+          setSpeakingParaIndex(null);
+        }
+        return;
+      }
+
+      ttsActiveRef.current = true;
+      setIsSpeaking(true);
+      setSpeakingParaIndex(pi);
+      if (ci !== chapterIndex) setChapterIndex(ci);
+      setJumpTarget(pi);
+
+      const utter = new SpeechSynthesisUtterance(para);
+      utter.rate = speechRate;
+      const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
+      if (v) utter.voice = v;
+
+      utter.onend = () => {
+        if (!ttsActiveRef.current) return;
+        if (pi + 1 < ch.paragraphs.length) {
+          speakParagraph(ci, pi + 1);
+        } else if (ci + 1 < book.chapters.length) {
+          speakParagraph(ci + 1, 0);
+        } else {
+          ttsActiveRef.current = false;
+          setIsSpeaking(false);
+          setSpeakingParaIndex(null);
+        }
+      };
+      window.speechSynthesis.speak(utter);
+    },
+    [book.chapters, chapterIndex, speechRate, voices, selectedVoiceUri]
+  );
+
+  const toggleSpeak = () => {
+    if (isSpeaking) {
+      window.speechSynthesis?.cancel();
+      ttsActiveRef.current = false;
+      setIsSpeaking(false);
+      setSpeakingParaIndex(null);
+    } else {
+      const startPi = speakingParaIndex ?? estimateCurrentParagraph();
+      speakParagraph(chapterIndex, startPi);
+    }
+  };
+
+  // Create Highlight
+  const handleCreateHighlight = async (color: HighlightColor, withNote = false) => {
+    if (!selectionDraft) return;
+    const hl: Highlight = {
+      id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      bookId: book.id,
+      chapterIndex: selectionDraft.chapterIndex,
+      paragraphIndex: selectionDraft.paragraphIndex,
+      startOffset: selectionDraft.startOffset,
+      endOffset: selectionDraft.endOffset,
+      text: selectionDraft.text,
+      color,
+      pageLabel: currentPageLabel,
+      createdAt: Date.now(),
+    };
+    await onAddHighlight(hl);
+    window.getSelection()?.removeAllRanges();
+    setSelectionDraft(null);
+    if (withNote) {
+      setNoteComposerFor(hl);
+      setNoteText('');
+    }
+  };
+
+  const handleLookupWord = async () => {
+    if (!selectionDraft) return;
+    const firstWord = selectionDraft.text.split(/\s+/)[0] || selectionDraft.text;
+    setDictLoading(true);
+    setVocabSavedMsg(false);
+    setDictResult({ word: firstWord, definition: 'Looking up…' });
+    const res = await lookupWord(firstWord);
+    setDictResult(res);
+    setDictLoading(false);
+  };
+
+  // Bookmark for current page/paragraph
+  const currentBookmark = useMemo(() => {
+    if (pdfOriginalMode) {
+      return bookBookmarks.find((b) => b.pdfPage === pdfPage);
+    }
+    const para = estimateCurrentParagraph();
+    return bookBookmarks.find(
+      (b) => !b.pdfPage && b.chapterIndex === chapterIndex && Math.abs(b.paragraphIndex - para) <= 2
+    );
+  }, [pdfOriginalMode, pdfPage, bookBookmarks, chapterIndex, estimateCurrentParagraph]);
+
+  const handleBookmarkClick = async () => {
+    if (currentBookmark) {
+      await onToggleBookmark(null, currentBookmark.id);
+    } else if (pdfOriginalMode) {
+      await onToggleBookmark({
+        id: `bm-${Date.now()}`,
+        bookId: book.id,
+        chapterIndex: 0,
+        paragraphIndex: 0,
+        pdfPage,
+        pageLabel: `Page ${pdfPage}`,
+        snippet: `${book.title} — PDF Page ${pdfPage}`,
+        createdAt: Date.now(),
+      });
+    } else {
+      const para = estimateCurrentParagraph();
+      const snippet = chapter.paragraphs[para] || chapter.title;
+      await onToggleBookmark({
+        id: `bm-${Date.now()}`,
+        bookId: book.id,
+        chapterIndex,
+        paragraphIndex: para,
+        pageLabel: currentPageLabel,
+        snippet: snippet.slice(0, 110) + (snippet.length > 110 ? '…' : ''),
+        createdAt: Date.now(),
+      });
+    }
+  };
+
+  // Swipe gestures on viewport
+  const onTouchStart = (e: React.TouchEvent) => {
+    if ((!pdfOriginalMode && readerSettings.mode !== 'paginated') || e.touches.length !== 1) return;
+    if (pdfOriginalMode && pdfZoom > 1) return; // Allow panning when zoomed in PDF
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      time: Date.now(),
+    };
+    setIsSwiping(false);
+  };
+
+  const onTouchMove = (e: React.TouchEvent) => {
+    if (!touchStartRef.current) return;
+    if (pdfOriginalMode && pdfZoom > 1) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+
+    const dx = e.touches[0].clientX - touchStartRef.current.x;
+    const dy = e.touches[0].clientY - touchStartRef.current.y;
+    if (!isSwiping && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      setIsSwiping(true);
+    }
+    if (isSwiping) setDragDeltaX(dx);
+  };
+
+  const onTouchEnd = () => {
+    if (isSwiping) {
+      if (pdfOriginalMode) {
+        hasInteractedRef.current = true;
+        const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+        if (dragDeltaX < -55) setPdfPage((p) => Math.min(maxPdf, p + 1));
+        else if (dragDeltaX > 55) setPdfPage((p) => Math.max(1, p - 1));
+      } else {
+        if (dragDeltaX < -55) goToPage(localPage + 1);
+        else if (dragDeltaX > 55) goToPage(localPage - 1);
+      }
+    }
+    setDragDeltaX(0);
+    setIsSwiping(false);
+    touchStartRef.current = null;
+  };
+
+  // Tap margins to turn page, tap center to toggle HUD
+  const handleViewportClick = (e: React.MouseEvent) => {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    if (selectionDraft) {
+      setSelectionDraft(null);
+      return;
+    }
+    if (editingHighlight) {
+      setEditingHighlight(null);
+      return;
+    }
+    if (!pdfOriginalMode && readerSettings.mode !== 'paginated') {
+      setChromeVisible((v) => !v);
+      return;
+    }
+
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const relX = (e.clientX - rect.left) / rect.width;
+    if (relX < 0.22) {
+      if (pdfOriginalMode) {
+        hasInteractedRef.current = true;
+        setPdfPage((p) => Math.max(1, p - 1));
+      } else {
+        goToPage(localPage - 1);
+      }
+    } else if (relX > 0.78) {
+      if (pdfOriginalMode) {
+        hasInteractedRef.current = true;
+        const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+        setPdfPage((p) => Math.min(maxPdf, p + 1));
+      } else {
+        goToPage(localPage + 1);
+      }
+    } else {
+      setChromeVisible((v) => !v);
+    }
+  };
+
+  // Page Scrubber pointer drag
+  const updateScrubFromClientX = (clientX: number, commit: boolean) => {
+    const el = scrubberRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    setScrubRatio(ratio);
+
+    if (commit) {
+      hasInteractedRef.current = true;
+      const targetPage = Math.max(1, Math.round(ratio * totalBookPages));
+      if (pdfOriginalMode) {
+        setPdfPage(targetPage);
+        setScrubRatio(null);
+        return;
+      }
+
+      let acc = 0;
+      for (let ci = 0; ci < estimatedChapterPages.length; ci++) {
+        const chPages = estimatedChapterPages[ci];
+        if (targetPage <= acc + chPages || ci === estimatedChapterPages.length - 1) {
+          const offsetInCh = Math.max(0, targetPage - acc - 1);
+          const paraRatio = offsetInCh / Math.max(1, chPages);
+          const targetPara = Math.floor(paraRatio * book.chapters[ci].paragraphs.length);
+          setChapterIndex(ci);
+          setJumpTarget(targetPara);
+          break;
+        }
+        acc += chPages;
+      }
+      setScrubRatio(null);
+    }
+  };
+
+  const remainingWordsBook = Math.max(
+    0,
+    Math.round(book.totalWords * (1 - globalPage / Math.max(1, totalBookPages)))
+  );
+  const minsLeftBook = Math.max(1, Math.round(remainingWordsBook / Math.max(120, wpm)));
+  const chWords = chapterWordCounts[chapterIndex] || 500;
+  const minsLeftChapter = Math.max(
+    1,
+    Math.round((chWords * ((pagesLeftInChapter + 1) / Math.max(1, chapterTotalPages))) / Math.max(120, wpm))
+  );
+
+  const footerSubtext = pdfOriginalMode
+    ? pagesLeftInChapter === 0
+      ? 'Last page of PDF'
+      : `${pagesLeftInChapter} ${pagesLeftInChapter === 1 ? 'page' : 'pages'} left`
+    : footerStatMode === 'pages'
+      ? pagesLeftInChapter === 0
+        ? 'Last page of chapter'
+        : `${pagesLeftInChapter} ${pagesLeftInChapter === 1 ? 'page' : 'pages'} left in chapter`
+      : footerStatMode === 'chTime'
+        ? `~${minsLeftChapter} min left in chapter`
+        : `~${Math.floor(minsLeftBook / 60)}h ${minsLeftBook % 60}m left in book`;
+
+  const scrubDisplayRatio =
+    scrubRatio !== null ? scrubRatio : Math.min(1, globalPage / Math.max(1, totalBookPages));
+  const scrubPreviewPage = Math.max(1, Math.round(scrubDisplayRatio * totalBookPages));
+
+  const renderChapterBody = () => (
+    <>
+      <div
+        className="text-center font-bold tracking-tight pt-3 pb-5"
+        style={{
+          paddingLeft: `${marginPx}px`,
+          paddingRight: `${marginPx}px`,
+          fontFamily: FONT_FAMILIES[readerSettings.font],
+          fontSize: `${Math.round(readerSettings.fontSize * 1.45)}px`,
+          color: palette.fg,
+        }}
+      >
+        {chapter.displayHeading}
+      </div>
+
+      {chapter.paragraphs.map((para, pi) => {
+        const paraHls = chapterHighlightsByPara.get(pi) || [];
+        const isTtsActive = speakingParaIndex === pi;
+        const isDimmed =
+          readerSettings.focusBand && focusedParaIndex !== null && focusedParaIndex !== pi;
+
+        return (
+          <p
+            key={`${chapter.id}-p-${pi}`}
+            data-para-index={pi}
+            onClick={(e) => {
+              if (readerSettings.focusBand) {
+                e.stopPropagation();
+                setFocusedParaIndex((prev) => (prev === pi ? null : pi));
+              }
+            }}
+            className="mb-3.5 transition-opacity duration-200"
+            style={{
+              paddingLeft: `${marginPx}px`,
+              paddingRight: `${marginPx}px`,
+              fontFamily: FONT_FAMILIES[readerSettings.font],
+              fontSize: `${readerSettings.fontSize}px`,
+              lineHeight: readerSettings.lineHeight,
+              textAlign: readerSettings.textAlign,
+              color: palette.fg,
+              opacity: isDimmed ? 0.3 : 1,
+              backgroundColor: isTtsActive
+                ? palette.isDark
+                  ? 'rgba(42, 195, 199, 0.16)'
+                  : 'rgba(13, 139, 142, 0.11)'
+                : undefined,
+              borderRadius: isTtsActive ? '8px' : undefined,
+            }}
+          >
+            {renderFormattedParagraph(
+              para,
+              paraHls,
+              readerSettings.bionicReading,
+              readerSettings.bionicStrength,
+              (hl) => setEditingHighlight(hl)
+            )}
+          </p>
+        );
+      })}
+    </>
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex flex-col overflow-hidden transition-colors duration-300"
+      style={{ backgroundColor: palette.bg, color: palette.fg }}
+    >
+      {/* Top Floating Liquid Glass Header */}
+      <header
+        className={`pt-safe px-4 pb-2 flex items-center justify-between gap-2 z-20 transition-all duration-200 ${
+          chromeVisible ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-4 pointer-events-none'
+        }`}
+      >
+        <div className="flex items-center gap-2 shrink-0">
+          <GlassCircleButton
+            size="sm"
+            readerMode
+            readerDark={palette.isDark}
+            onClick={() => {
+              flushProgress();
+              onClose();
+            }}
+            aria-label="Close reader"
+          >
+            <X size={18} weight="bold" />
+          </GlassCircleButton>
+          <GlassCircleButton
+            size="sm"
+            readerMode
+            readerDark={palette.isDark}
+            onClick={() => setShowToc(true)}
+            aria-label="Table of contents and X-Ray"
+          >
+            <ListBullets size={19} weight="bold" />
+          </GlassCircleButton>
+        </div>
+
+        {/* Center Title or PDF Mode Switch */}
+        <div className="flex flex-col items-center min-w-0 px-1">
+          <div className="text-[14.5px] font-semibold tracking-tight truncate max-w-[165px]">
+            {book.title}
+          </div>
+          {pdfDoc && (
+            <button
+              type="button"
+              onClick={() => setPdfOriginalMode((m) => !m)}
+              className="mt-0.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold flex items-center gap-1 bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] cursor-pointer"
+            >
+              {pdfOriginalMode ? <Article size={11} weight="bold" /> : <FilePdf size={11} weight="fill" />}
+              {pdfOriginalMode ? 'Switch to Reflow' : 'Original PDF'}
+            </button>
+          )}
+        </div>
+
+        <GlassPill
+          readerMode
+          readerDark={palette.isDark}
+          className="px-1 py-0.5 gap-0.5 shrink-0"
+        >
+          {pdfOriginalMode ? (
+            <button
+              type="button"
+              onClick={() => setPdfZoom((z) => (z === 1 ? 1.4 : 1))}
+              aria-label="Zoom PDF page"
+              className={`w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer ${
+                pdfZoom > 1 ? 'text-[var(--accent-teal)]' : ''
+              }`}
+            >
+              <MagnifyingGlassPlus size={18} weight={pdfZoom > 1 ? 'fill' : 'regular'} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowSearch(true)}
+              aria-label="Search inside book"
+              className="w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer"
+            >
+              <MagnifyingGlass size={18} weight="regular" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleBookmarkClick}
+            aria-label="Bookmark this page"
+            className="w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer"
+          >
+            <BookmarkSimple
+              size={19}
+              weight={currentBookmark ? 'fill' : 'regular'}
+              className={currentBookmark ? 'text-[var(--accent-teal)]' : ''}
+            />
+          </button>
+        </GlassPill>
+      </header>
+
+      {/* Main Book Reading Canvas */}
+      <main
+        ref={viewportRef}
+        onClick={handleViewportClick}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        className="flex-1 min-h-0 max-w-[680px] w-full mx-auto relative overflow-hidden"
+      >
+        {pdfOriginalMode ? (
+          <div className="h-full w-full overflow-auto no-scrollbar flex items-center justify-center p-2.5">
+            {pdfDoc ? (
+              <div
+                className="relative rounded-xl overflow-hidden shadow-[0_12px_34px_rgba(0,0,0,0.18)] border border-black/10 transition-transform duration-150"
+                style={{
+                  transform: dragDeltaX ? `translate3d(${dragDeltaX * 0.6}px, 0, 0)` : undefined,
+                }}
+              >
+                <canvas ref={pdfCanvasRef} className="block bg-white" />
+                {pdfRendering && (
+                  <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/55 text-white text-[10px] font-semibold">
+                    Rendering…
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-[14px] text-[var(--text-secondary)]">Loading PDF pages…</div>
+            )}
+          </div>
+        ) : readerSettings.mode === 'paginated' ? (
+          <div
+            ref={columnsRef}
+            className="h-full select-text"
+            style={{
+              columnWidth: `${Math.max(260, viewportWidth)}px`,
+              columnGap: '0px',
+              columnFill: 'auto',
+              transform: `translate3d(${-localPage * viewportWidth + dragDeltaX}px, 0, 0)`,
+              transition: isSwiping ? 'none' : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+          >
+            {renderChapterBody()}
+          </div>
+        ) : (
+          <div
+            ref={scrollRef}
+            onScroll={handleScrollContainer}
+            className="h-full overflow-y-auto no-scrollbar pb-36 select-text"
+          >
+            {renderChapterBody()}
+            <div className="flex items-center justify-between px-6 py-8">
+              <button
+                type="button"
+                disabled={chapterIndex === 0}
+                onClick={() => {
+                  hasInteractedRef.current = true;
+                  setChapterIndex((c) => Math.max(0, c - 1));
+                  scrollRef.current?.scrollTo({ top: 0 });
+                }}
+                className="px-4 py-2 rounded-full liquid-glass-reader text-[13.5px] font-semibold flex items-center gap-1 disabled:opacity-30 cursor-pointer"
+              >
+                <CaretLeft size={15} weight="bold" />
+                Prev Chapter
+              </button>
+              <button
+                type="button"
+                disabled={chapterIndex >= book.chapters.length - 1}
+                onClick={() => {
+                  hasInteractedRef.current = true;
+                  setChapterIndex((c) => Math.min(book.chapters.length - 1, c + 1));
+                  scrollRef.current?.scrollTo({ top: 0 });
+                }}
+                className="px-4 py-2 rounded-full liquid-glass-reader text-[13.5px] font-semibold flex items-center gap-1 disabled:opacity-30 cursor-pointer"
+              >
+                Next Chapter
+                <CaretRight size={15} weight="bold" />
+              </button>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Selection Floating Highlight & Dictionary Pill */}
+      {selectionDraft && !pdfOriginalMode && (
+        <div className="fixed inset-x-0 bottom-[132px] z-30 flex justify-center px-4 pointer-events-none">
+          <div className="pointer-events-auto liquid-glass-strong rounded-full px-3 py-2 flex items-center gap-2 shadow-2xl">
+            {HIGHLIGHT_DOTS.map((d) => (
+              <button
+                key={d.color}
+                type="button"
+                aria-label={`Highlight ${d.color}`}
+                onClick={() => handleCreateHighlight(d.color, false)}
+                className="w-7 h-7 rounded-full border border-black/15 glass-press cursor-pointer"
+                style={{ backgroundColor: d.hex }}
+              />
+            ))}
+            <div className="w-[1px] h-5 bg-[var(--border-hairline)] mx-0.5" />
+            <button
+              type="button"
+              onClick={() => handleCreateHighlight('yellow', true)}
+              className="px-2.5 py-1 rounded-full text-[12.5px] font-semibold text-[var(--text-primary)] hover:bg-black/5 cursor-pointer flex items-center gap-1"
+            >
+              <Note size={15} />
+              Note
+            </button>
+            <button
+              type="button"
+              onClick={handleLookupWord}
+              className="px-2.5 py-1 rounded-full text-[12.5px] font-semibold text-[var(--accent-teal)] hover:bg-[var(--accent-teal-soft)] cursor-pointer flex items-center gap-1"
+            >
+              <BookOpenText size={15} />
+              Define
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if ('speechSynthesis' in window) {
+                  window.speechSynthesis.cancel();
+                  const u = new SpeechSynthesisUtterance(selectionDraft.text);
+                  u.rate = speechRate;
+                  window.speechSynthesis.speak(u);
+                }
+              }}
+              aria-label="Speak selection"
+              className="p-1.5 rounded-full text-[var(--text-primary)] cursor-pointer"
+            >
+              <SpeakerHigh size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Existing Highlight Quick Edit Popover */}
+      {editingHighlight && !selectionDraft && !pdfOriginalMode && (
+        <div className="fixed inset-x-0 bottom-[132px] z-30 flex justify-center px-4 pointer-events-none">
+          <div className="pointer-events-auto liquid-glass-strong rounded-full px-3.5 py-2 flex items-center gap-2.5 shadow-2xl">
+            <button
+              type="button"
+              onClick={() => {
+                setNoteComposerFor(editingHighlight);
+                setNoteText(editingHighlight.note || '');
+                setEditingHighlight(null);
+              }}
+              className="text-[12.5px] font-semibold text-[var(--accent-teal)] flex items-center gap-1 cursor-pointer"
+            >
+              <Note size={15} />
+              {editingHighlight.note ? 'Edit Note' : 'Add Note'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onShareQuote(book, editingHighlight);
+                setEditingHighlight(null);
+              }}
+              className="text-[12.5px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <Export size={15} />
+              Share
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await onDeleteHighlight(editingHighlight.id);
+                setEditingHighlight(null);
+              }}
+              className="text-[12.5px] font-semibold text-red-500 flex items-center gap-1 cursor-pointer"
+            >
+              <Trash size={15} />
+              Remove
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Floating Liquid Glass Scrubber + Toolbar */}
+      <footer
+        className={`pb-safe px-4 pt-1 z-20 transition-all duration-200 ${
+          chromeVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6 pointer-events-none'
+        }`}
+      >
+        <div className="max-w-[460px] mx-auto space-y-2.5 relative">
+          {scrubRatio !== null && (
+            <div className="absolute -top-12 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full liquid-glass-strong text-[12.5px] font-semibold whitespace-nowrap shadow-lg">
+              Page {scrubPreviewPage} of {totalBookPages} · {Math.round(scrubRatio * 100)}%
+            </div>
+          )}
+
+          {/* Tick-Mark Page Scrubber Capsule */}
+          <div
+            ref={scrubberRef}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              updateScrubFromClientX(e.clientX, false);
+            }}
+            onPointerMove={(e) => {
+              if (e.buttons > 0 || e.pressure > 0) {
+                updateScrubFromClientX(e.clientX, false);
+              }
+            }}
+            onPointerUp={(e) => updateScrubFromClientX(e.clientX, true)}
+            className={`h-[38px] rounded-full px-4 flex items-center justify-between relative cursor-ew-resize select-none touch-none ${
+              palette.isDark ? 'liquid-glass-reader-dark' : 'liquid-glass-reader'
+            }`}
+            role="slider"
+            aria-label="Book page scrubber"
+            aria-valuemin={1}
+            aria-valuemax={totalBookPages}
+            aria-valuenow={globalPage}
+          >
+            {Array.from({ length: 42 }).map((_, i) => (
+              <span
+                key={i}
+                className={`w-[1.5px] rounded-full ${
+                  i % 7 === 0 ? 'h-3.5 opacity-45' : 'h-2 opacity-22'
+                }`}
+                style={{ backgroundColor: palette.fg }}
+              />
+            ))}
+
+            <div
+              className={`absolute top-1 bottom-1 w-10 -ml-5 rounded-full shadow-md border flex items-center justify-center pointer-events-none ${
+                palette.isDark ? 'bg-white/25 border-white/40' : 'bg-white/85 border-white'
+              }`}
+              style={{
+                left: `calc(18px + (100% - 36px) * ${scrubDisplayRatio})`,
+              }}
+            >
+              <div className="w-[2px] h-3.5 rounded-full bg-[var(--accent-teal)]" />
+            </div>
+          </div>
+
+          {/* Bottom Action Row */}
+          <div className="flex items-center justify-between gap-2">
+            <GlassPill readerMode readerDark={palette.isDark} className="px-1 py-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowAppearance(true)}
+                aria-label="Appearance and reading tools"
+                className="px-3 h-10 rounded-full text-[15px] font-semibold tracking-tight glass-press cursor-pointer"
+              >
+                AA
+              </button>
+              <div className="w-[0.5px] h-5 bg-current opacity-15" />
+              <button
+                type="button"
+                onClick={() => setShowAudio(true)}
+                aria-label="Read aloud and soundscapes"
+                className={`px-3 h-10 rounded-full flex items-center justify-center glass-press cursor-pointer ${
+                  isSpeaking ? 'text-[var(--accent-teal)]' : ''
+                }`}
+              >
+                <SpeakerHigh size={19} weight={isSpeaking ? 'fill' : 'regular'} />
+              </button>
+            </GlassPill>
+
+            <button
+              type="button"
+              onClick={() =>
+                setFooterStatMode((m) =>
+                  m === 'pages' ? 'chTime' : m === 'chTime' ? 'bookTime' : 'pages'
+                )
+              }
+              className={`px-4 py-1.5 rounded-full flex flex-col items-center justify-center min-w-0 glass-press cursor-pointer ${
+                palette.isDark ? 'liquid-glass-reader-dark' : 'liquid-glass-reader'
+              }`}
+            >
+              <span className="text-[12px] font-semibold leading-tight tabular-nums whitespace-nowrap">
+                Page {globalPage} of {totalBookPages} ({bookPercent}%)
+              </span>
+              <span
+                className="text-[10.5px] leading-tight whitespace-nowrap mt-0.5"
+                style={{ color: palette.muted }}
+              >
+                {footerSubtext}
+              </span>
+            </button>
+
+            <GlassCircleButton
+              size="md"
+              readerMode
+              readerDark={palette.isDark}
+              onClick={() => setShowQuickNote(true)}
+              aria-label="Quick page note"
+            >
+              <Note size={19} weight="regular" />
+            </GlassCircleButton>
+          </div>
+        </div>
+      </footer>
+
+      {/* Reader Sheets */}
+      <ReaderAppearanceSheet
+        open={showAppearance}
+        onClose={() => setShowAppearance(false)}
+        readerSettings={readerSettings}
+        onChange={onUpdateReaderSettings}
+        onOpenSpeedReader={() =>
+          onOpenSpeedReader(book, chapterIndex, estimateCurrentParagraph())
+        }
+      />
+
+      <ReaderTocXRaySheet
+        open={showToc}
+        onClose={() => setShowToc(false)}
+        book={book}
+        currentChapterIndex={chapterIndex}
+        bookmarks={bookBookmarks}
+        highlights={bookHighlights}
+        wpm={wpm}
+        onJumpTo={(ci, pi = 0, targetPdfPage) => {
+          hasInteractedRef.current = true;
+          if (targetPdfPage) {
+            setPdfOriginalMode(true);
+            setPdfPage(targetPdfPage);
+            return;
+          }
+          const targetChapter = book.chapters[ci];
+          if (pdfOriginalMode && targetChapter?.pdfPageStart) {
+            setPdfPage(targetChapter.pdfPageStart);
+          } else {
+            setPdfOriginalMode(false);
+            setChapterIndex(ci);
+            setJumpTarget(pi);
+          }
+        }}
+        onDeleteBookmark={onDeleteBookmark}
+      />
+
+      <ReaderAudioSheet
+        open={showAudio}
+        onClose={() => setShowAudio(false)}
+        isSpeaking={isSpeaking}
+        speechRate={speechRate}
+        voices={voices}
+        selectedVoiceUri={selectedVoiceUri}
+        sleepMinutesLeft={sleepMinutesLeft}
+        onToggleSpeak={toggleSpeak}
+        onStepSpeak={(dir) => {
+          const base = speakingParaIndex ?? estimateCurrentParagraph();
+          speakParagraph(chapterIndex, Math.max(0, base + dir));
+        }}
+        onChangeRate={(r) => {
+          setSpeechRate(r);
+          if (isSpeaking && speakingParaIndex !== null) {
+            speakParagraph(chapterIndex, speakingParaIndex);
+          }
+        }}
+        onChangeVoice={(uri) => {
+          setSelectedVoiceUri(uri);
+          if (isSpeaking && speakingParaIndex !== null) {
+            speakParagraph(chapterIndex, speakingParaIndex);
+          }
+        }}
+        onSetSleepTimer={setSleepMinutesLeft}
+      />
+
+      <ReaderSearchSheet
+        open={showSearch}
+        onClose={() => setShowSearch(false)}
+        book={book}
+        onJumpTo={(ci, pi) => {
+          hasInteractedRef.current = true;
+          setPdfOriginalMode(false);
+          setChapterIndex(ci);
+          setJumpTarget(pi);
+        }}
+      />
+
+      {/* Note Composer Sheet */}
+      <GlassSheet
+        open={Boolean(noteComposerFor)}
+        onClose={() => setNoteComposerFor(null)}
+        title="Add Margin Note"
+      >
+        {noteComposerFor && (
+          <div className="space-y-3">
+            <div className="p-3 rounded-2xl bg-[var(--bg-card-muted)] text-[13.5px] line-clamp-3">
+              “{noteComposerFor.text}”
+            </div>
+            <textarea
+              rows={4}
+              autoFocus
+              placeholder="Write your thoughts on this passage..."
+              value={noteText}
+              onChange={(e) => setNoteText(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-2xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)] text-[14.5px] outline-none focus:border-[var(--accent-teal)]"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                await onAddHighlight({
+                  ...noteComposerFor,
+                  note: noteText.trim() || undefined,
+                });
+                setNoteComposerFor(null);
+              }}
+              className="w-full py-3 rounded-2xl bg-[var(--accent-teal)] text-white font-semibold cursor-pointer"
+            >
+              Save Note
+            </button>
+          </div>
+        )}
+      </GlassSheet>
+
+      {/* Quick Page Note Sheet */}
+      <GlassSheet
+        open={showQuickNote}
+        onClose={() => setShowQuickNote(false)}
+        title={`Quick Note · ${currentPageLabel}`}
+      >
+        <div className="space-y-3">
+          <div className="text-[12.5px] text-[var(--text-secondary)] flex items-center gap-1.5">
+            <HighlighterCircle size={16} className="text-[var(--accent-teal)]" />
+            <span>
+              {pdfOriginalMode
+                ? `Attaches a note to PDF ${currentPageLabel}`
+                : `Attaches a quote & note for the current passage (${chapter.title})`}
+            </span>
+          </div>
+          <textarea
+            rows={4}
+            placeholder="Jot down a reaction, idea, or summary for this page..."
+            value={quickNoteText}
+            onChange={(e) => setQuickNoteText(e.target.value)}
+            className="w-full px-3.5 py-2.5 rounded-2xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)] text-[14.5px] outline-none focus:border-[var(--accent-teal)]"
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              const pi = pdfOriginalMode ? 0 : estimateCurrentParagraph();
+              const para = pdfOriginalMode
+                ? `${book.title} — ${currentPageLabel}`
+                : chapter.paragraphs[pi] || chapter.title;
+              const excerpt = para.slice(0, Math.min(para.length, 130));
+              await onAddHighlight({
+                id: `hl-${Date.now()}`,
+                bookId: book.id,
+                chapterIndex,
+                paragraphIndex: pi,
+                startOffset: 0,
+                endOffset: excerpt.length,
+                text: excerpt,
+                note: quickNoteText.trim() || undefined,
+                color: 'yellow',
+                pageLabel: currentPageLabel,
+                createdAt: Date.now(),
+              });
+              setQuickNoteText('');
+              setShowQuickNote(false);
+            }}
+            className="w-full py-3 rounded-2xl bg-[var(--accent-teal)] text-white font-semibold cursor-pointer"
+          >
+            Save to Notes
+          </button>
+        </div>
+      </GlassSheet>
+
+      {/* Dictionary Lookup Sheet */}
+      <GlassSheet
+        open={Boolean(dictResult)}
+        onClose={() => setDictResult(null)}
+        title="Dictionary & Vocabulary"
+      >
+        {dictResult && (
+          <div className="space-y-3">
+            <div>
+              <div className="text-[24px] font-bold capitalize tracking-tight">
+                {dictResult.word}
+              </div>
+              <div className="text-[13px] text-[var(--text-secondary)]">
+                {dictResult.phonetic} {dictResult.partOfSpeech ? `· ${dictResult.partOfSpeech}` : ''}
+              </div>
+            </div>
+            <p className="text-[15px] leading-relaxed">
+              {dictLoading ? 'Searching dictionary…' : dictResult.definition}
+            </p>
+            {dictResult.example && (
+              <p className="text-[13.5px] italic text-[var(--text-secondary)]">
+                “{dictResult.example}”
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={vocabSavedMsg}
+              onClick={async () => {
+                await onSaveVocab({
+                  id: `vocab-${Date.now()}`,
+                  word: dictResult.word,
+                  phonetic: dictResult.phonetic,
+                  partOfSpeech: dictResult.partOfSpeech,
+                  definition: dictResult.definition,
+                  example: dictResult.example,
+                  bookId: book.id,
+                  bookTitle: book.title,
+                  mastery: 0,
+                  createdAt: Date.now(),
+                });
+                setVocabSavedMsg(true);
+              }}
+              className="w-full py-3 rounded-2xl bg-[var(--accent-teal)] text-white font-semibold cursor-pointer disabled:opacity-75"
+            >
+              {vocabSavedMsg ? '✓ Saved to Vocab Vault' : 'Save to Vocab Flashcards'}
+            </button>
+          </div>
+        )}
+      </GlassSheet>
+    </div>
+  );
+};

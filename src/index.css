@@ -1,0 +1,190 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-canvas: #f2f2f7;
+    --bg-card: #ffffff;
+    --bg-card-muted: #f8f8fa;
+    --text-primary: #0f0f12;
+    --text-secondary: #6e6e73;
+    --text-tertiary: #8e8e93;
+    --accent-teal: #0d8b8e;
+    --accent-teal-soft: rgba(13, 139, 142, 0.14);
+    --border-hairline: rgba(0, 0, 0, 0.07);
+    --glass-bg: rgba(255, 255, 255, 0.72);
+    --glass-bg-strong: rgba(255, 255, 255, 0.86);
+    --glass-pill-active: rgba(226, 232, 238, 0.82);
+    --glass-border: rgba(255, 255, 255, 0.88);
+    --glass-shadow: 0 10px 30px -6px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.92), inset 0 -1px 0.5px rgba(255, 255, 255, 0.35);
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+    --font-book-serif: "Newsreader", "Literata", "New York", "Iowan Old Style", Georgia, serif;
+    --font-book-literata: "Literata", "New York", Georgia, serif;
+    --font-book-sans: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+    --font-book-dyslexic: "Atkinson Hyperlegible Next", -apple-system, system-ui, sans-serif;
+    --font-book-mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  .dark {
+    --bg-canvas: #000000;
+    --bg-card: #1c1c1e;
+    --bg-card-muted: #2c2c2e;
+    --text-primary: #f5f5f7;
+    --text-secondary: #a1a1a6;
+    --text-tertiary: #6e6e73;
+    --accent-teal: #2ac3c7;
+    --accent-teal-soft: rgba(42, 195, 199, 0.18);
+    --border-hairline: rgba(255, 255, 255, 0.11);
+    --glass-bg: rgba(34, 34, 38, 0.72);
+    --glass-bg-strong: rgba(44, 44, 48, 0.88);
+    --glass-pill-active: rgba(255, 255, 255, 0.16);
+    --glass-border: rgba(255, 255, 255, 0.2);
+    --glass-shadow: 0 12px 32px -6px rgba(0, 0, 0, 0.52), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), inset 0 -1px 0.5px rgba(255, 255, 255, 0.06);
+  }
+
+  * {
+    -webkit-tap-highlight-color: transparent;
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-ui);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: contain;
+  }
+}
+
+/* iOS 26 Liquid Glass Surfaces */
+.liquid-glass {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(28px) saturate(190%);
+  box-shadow: var(--glass-specular), var(--glass-shadow);
+  border: 0.5px solid var(--glass-border);
+}
+
+.liquid-glass-strong {
+  background: var(--glass-bg-strong);
+  -webkit-backdrop-filter: blur(36px) saturate(200%);
+  backdrop-filter: blur(36px) saturate(200%);
+  box-shadow: var(--glass-specular), var(--glass-shadow);
+  border: 0.5px solid var(--glass-border);
+}
+
+.liquid-glass-reader {
+  background: rgba(255, 252, 244, 0.78);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.92), inset 0 -1px 0.5px rgba(255, 255, 255, 0.4), 0 8px 26px -6px rgba(32, 24, 10, 0.14), 0 0 0 0.5px rgba(60, 48, 24, 0.08);
+}
+
+.liquid-glass-reader-dark {
+  background: rgba(34, 34, 38, 0.78);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.18), inset 0 -1px 0.5px rgba(255, 255, 255, 0.05), 0 10px 28px -6px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+}
+
+/* Smooth glass button press feedback without layout shift */
+.glass-press {
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, background-color 160ms ease;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.glass-press:active {
+  transform: scale(0.95);
+  opacity: 0.85;
+}
+
+/* Safe area helpers */
+.pt-safe {
+  padding-top: max(12px, var(--safe-top));
+}
+
+.pb-safe {
+  padding-bottom: max(14px, var(--safe-bottom));
+}
+
+/* Hide scrollbars while preserving smooth scroll */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Classic cloth book texture & spine */
+.book-cloth {
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 0),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.22) 0%, rgba(255, 255, 255, 0.12) 4%, rgba(0, 0, 0, 0.08) 7%, transparent 11%, transparent 95%, rgba(0, 0, 0, 0.12) 100%);
+  background-size: 4px 4px, 100% 100%;
+}
+
+/* Organic highlighter ink markers */
+.hl-yellow {
+  background: linear-gradient(104deg, rgba(255, 232, 72, 0.78) 0%, rgba(255, 235, 92, 0.92) 48%, rgba(255, 224, 62, 0.82) 100%);
+  color: #151410;
+  border-radius: 3px;
+  padding: 1px 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.hl-green {
+  background: linear-gradient(104deg, rgba(134, 239, 172, 0.72) 0%, rgba(110, 231, 183, 0.82) 100%);
+  color: #0e1c14;
+  border-radius: 3px;
+  padding: 1px 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.hl-cyan {
+  background: linear-gradient(104deg, rgba(125, 211, 252, 0.75) 0%, rgba(103, 232, 249, 0.85) 100%);
+  color: #0c1926;
+  border-radius: 3px;
+  padding: 1px 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.hl-purple {
+  background: linear-gradient(104deg, rgba(216, 180, 254, 0.76) 0%, rgba(196, 181, 253, 0.86) 100%);
+  color: #1e122b;
+  border-radius: 3px;
+  padding: 1px 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.hl-pink {
+  background: linear-gradient(104deg, rgba(253, 164, 175, 0.76) 0%, rgba(249, 168, 212, 0.86) 100%);
+  color: #291119;
+  border-radius: 3px;
+  padding: 1px 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* Reduced motion support */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
