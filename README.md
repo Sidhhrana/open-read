@@ -22,7 +22,7 @@
 - **Bionic Reading & Focus Spotlight**: Adjustable fixation bolding and tap-to-spotlight paragraph focus.
 - **Hyper-Read (RSVP Speed Reader)**: Center-aligned Optimal Recognition Point (ORP) jet mode (`180–850 WPM`) with punctuation pacing.
 - **Offline Book X-Ray**: Client-side entity/character frequency extraction, recurring motifs, reading time estimates, and spoiler-safe chapter recaps.
-- **Audiobook TTS + Offline Web Audio Soundscapes**: Read Aloud with live paragraph tracking, voice/speed selector, sleep timer, and 5 synthesized zero-download ambient soundscapes (*Rain on Window*, *Cozy Fireplace*, *Library Silence*, *Night Ocean*, *Study Pad*).
+- **Audiobook TTS (KittenTTS 2 Nano/Mini) + Offline Soundscapes**: Neural on-device TTS powered by KittenTTS 2 Nano & Mini (cached offline in browser storage via ONNX Runtime Web) with female & male character voices, expressive voice modulation & dialogue shift, live sentence highlighting on books & PDFs, one-tap `.wav` chapter export, Screen Wake Lock, sleep timer, and 5 procedural ambient soundscapes (*Rain on Window*, *Cozy Fireplace*, *Library Silence*, *Night Ocean*, *Study Pad*).
 - **Notes, Vocab Vault & Share Cards**: Collapsible per-book highlight cards, Markdown export, live word dictionary lookup with spaced-repetition flashcards, and high-DPI `<canvas>` PNG quote/milestone poster export.
 
 ---
@@ -32,7 +32,7 @@
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Phosphor Icons
 - **PWA & Offline**: `vite-plugin-pwa` (Workbox precaching & auto-update Service Worker)
 - **Storage**: Browser IndexedDB via `idb` (books, PDF blobs, highlights, bookmarks, vocabulary, daily logs)
-- **Parsers & Rendering**: `pdfjs-dist` (local module worker), `jszip` (EPUB container/OPF/spine parser), Web Audio API, Web Speech API
+- **Parsers & Rendering**: `pdfjs-dist` (local module worker), `jszip`, `onnxruntime-web` (KittenTTS 2 Nano/Mini WASM inference), `phonemizer`, Web Audio API, Screen Wake Lock API
 - **Hosting**: Cloudflare Workers Static Assets (SPA routing + edge caching + Workers Logs & Traces)
 
 ---

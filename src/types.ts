@@ -98,6 +98,19 @@ export interface AppStats {
   lastReadDate: string;
 }
 
+export type TtsEngine = 'kitten-nano' | 'kitten-mini' | 'device';
+export type TtsModulation = 'expressive' | 'calm' | 'neutral';
+export type TtsWarmth = 'deep' | 'natural' | 'bright';
+
+export interface AudiobookSettings {
+  engine: TtsEngine;
+  voiceKey: string;
+  rate: number;
+  modulation: TtsModulation;
+  dialogueShift: boolean;
+  warmth: TtsWarmth;
+}
+
 export interface ReaderSettings {
   theme: ReaderTheme;
   font: ReaderFont;
@@ -109,11 +122,13 @@ export interface ReaderSettings {
   bionicStrength: 1 | 2 | 3;
   focusBand: boolean;
   textAlign: 'left' | 'justify';
+  keepScreenAwake?: boolean;
 }
 
 export interface AppSettings {
   appearance: 'light' | 'dark' | 'system';
   reader: ReaderSettings;
+  audiobook?: AudiobookSettings;
 }
 
 export interface XRayData {

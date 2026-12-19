@@ -44,42 +44,81 @@ function renderSegmentText(
   });
 }
 
+export interface ActiveSentenceRange {
+  start: number;
+  end: number;
+}
+
 /**
- * Renders a paragraph with deterministic non-overlapping highlight spans and optional Bionic Reading.
+ * Renders a paragraph with deterministic non-overlapping highlight spans,
+ * live active-sentence highlighting, and optional Bionic Reading.
  */
 export function renderFormattedParagraph(
   text: string,
   highlights: Highlight[],
   bionic: boolean,
   strength: 1 | 2 | 3,
-  onClickHighlight: (h: Highlight, e: React.MouseEvent) => void
+  onClickHighlight: (h: Highlight, e: React.MouseEvent) => void,
+  activeSentence?: ActiveSentenceRange | null
 ): React.ReactNode {
-  if (highlights.length === 0) {
-    return renderSegmentText(text, bionic, strength, 'seg-0');
-  }
-
-  // Sort highlights by startOffset and build clean sequential segments
-  const sorted = [...highlights]
+  const validHighlights = [...highlights]
     .filter((h) => h.startOffset < text.length && h.endOffset > h.startOffset)
     .sort((a, b) => a.startOffset - b.startOffset);
 
-  const nodes: React.ReactNode[] = [];
-  let cursor = 0;
+  const hasSentence =
+    Boolean(activeSentence) &&
+    activeSentence!.end > activeSentence!.start &&
+    activeSentence!.start < text.length;
 
-  sorted.forEach((hl, idx) => {
-    const start = Math.max(cursor, hl.startOffset);
-    const end = Math.min(text.length, hl.endOffset);
-    if (start > cursor) {
-      nodes.push(
-        <React.Fragment key={`plain-${idx}-${cursor}`}>
-          {renderSegmentText(text.slice(cursor, start), bionic, strength, `p-${idx}`)}
-        </React.Fragment>
-      );
-    }
-    if (end > start) {
+  if (validHighlights.length === 0 && !hasSentence) {
+    return renderSegmentText(text, bionic, strength, 'seg-0');
+  }
+
+  const points = new Set<number>([0, text.length]);
+  for (const h of validHighlights) {
+    points.add(Math.max(0, Math.min(text.length, h.startOffset)));
+    points.add(Math.max(0, Math.min(text.length, h.endOffset)));
+  }
+  if (hasSentence && activeSentence) {
+    points.add(Math.max(0, Math.min(text.length, activeSentence.start)));
+    points.add(Math.max(0, Math.min(text.length, activeSentence.end)));
+  }
+
+  const sortedPoints = [...points].sort((a, b) => a - b);
+  const nodes: React.ReactNode[] = [];
+
+  for (let idx = 0; idx < sortedPoints.length - 1; idx++) {
+    const start = sortedPoints[idx];
+    const end = sortedPoints[idx + 1];
+    if (end <= start) continue;
+
+    const slice = text.slice(start, end);
+    const hl = validHighlights.find((h) => start >= h.startOffset && end <= h.endOffset);
+    const isTts =
+      hasSentence &&
+      activeSentence !== null &&
+      activeSentence !== undefined &&
+      start >= activeSentence.start &&
+      end <= activeSentence.end;
+
+    const inner = renderSegmentText(slice, bionic, strength, `seg-${idx}`);
+    const content = isTts ? (
+      <span
+        key={`tts-${idx}`}
+        data-tts-active="true"
+        className="tts-active-sentence"
+      >
+        {inner}
+      </span>
+    ) : (
+      inner
+    );
+
+    if (hl) {
+      const isHighlightEnd = end === Math.min(text.length, hl.endOffset);
       nodes.push(
         <mark
-          key={`hl-${hl.id}`}
+          key={`hl-${hl.id}-${idx}`}
           data-highlight-id={hl.id}
           onClick={(e) => {
             e.stopPropagation();
@@ -87,8 +126,8 @@ export function renderFormattedParagraph(
           }}
           className={`hl-${hl.color} cursor-pointer transition-opacity active:opacity-75`}
         >
-          {renderSegmentText(text.slice(start, end), bionic, strength, `h-${idx}`)}
-          {hl.note ? (
+          {content}
+          {isHighlightEnd && hl.note ? (
             <span
               className="inline-block ml-1 align-super text-[10px] font-sans font-bold opacity-70"
               aria-label="Has note"
@@ -98,16 +137,11 @@ export function renderFormattedParagraph(
           ) : null}
         </mark>
       );
-      cursor = end;
+    } else {
+      nodes.push(
+        <React.Fragment key={`seg-${idx}-${start}`}>{content}</React.Fragment>
+      );
     }
-  });
-
-  if (cursor < text.length) {
-    nodes.push(
-      <React.Fragment key={`tail-${cursor}`}>
-        {renderSegmentText(text.slice(cursor), bionic, strength, 'tail')}
-      </React.Fragment>
-    );
   }
 
   return nodes;

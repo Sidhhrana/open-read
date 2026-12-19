@@ -2,32 +2,49 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookBookmark,
   Check,
+  DownloadSimple,
   Eye,
+  Headphones,
   Lightning,
   ListBullets,
   MagnifyingGlass,
+  MoonStars,
   Pause,
   Play,
   SkipBack,
   SkipForward,
+  Sliders,
   SpeakerHigh,
   Sparkle,
+  Sun,
   Trash,
   Waveform,
 } from '@phosphor-icons/react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type {
+  AudiobookSettings,
   Book,
   Bookmark,
   Highlight,
   ReaderFont,
   ReaderSettings,
   ReaderTheme,
+  TtsEngine,
+  TtsModulation,
+  TtsWarmth,
 } from '../types';
 import { GlassSheet } from './LiquidGlass';
 import { analyzeBookXRay } from '../lib/parsers';
 import { extractCleanPdfPageText } from '../lib/pdfRenderer';
 import { ambience, SOUNDSCAPES, type SoundscapeId } from '../lib/ambience';
+import {
+  KITTEN_MODELS,
+  KITTEN_VOICES,
+  resolveVoiceForEngine,
+  type VoiceGender,
+} from '../lib/kittenVoices';
+import { isWakeLockSupported } from '../lib/wakeLock';
+import type { LoadProgressEvent } from '../lib/kittenClient';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Appearance & Reading Powerups Sheet (AA)                                */
@@ -170,6 +187,38 @@ export const ReaderAppearanceSheet: React.FC<AppearanceSheetProps> = ({
 
             <div className="p-3 rounded-2xl bg-[var(--bg-card-muted)] text-[12px] text-[var(--text-secondary)] leading-relaxed">
               Displaying original PDF pages with exact spacing, fonts, and formatting untouched.
+            </div>
+
+            {/* Keep Screen Awake (PDF mode) */}
+            <div className="flex items-center justify-between p-3 rounded-2xl bg-[var(--bg-card-muted)]">
+              <div>
+                <div className="text-[14px] font-bold flex items-center gap-1.5">
+                  <Sun size={16} weight="duotone" className="text-[var(--accent-teal)]" />
+                  Keep Screen Awake
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {isWakeLockSupported()
+                    ? 'Screen Wake Lock stays on while reading'
+                    : 'Not supported in this browser'}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!isWakeLockSupported()}
+                onClick={() => update({ keepScreenAwake: !readerSettings.keepScreenAwake })}
+                className={`w-12 h-7 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-40 ${
+                  readerSettings.keepScreenAwake
+                    ? 'bg-[var(--accent-teal)]'
+                    : 'bg-black/20 dark:bg-white/20'
+                }`}
+                aria-label="Toggle Screen Wake Lock"
+              >
+                <div
+                  className={`w-6 h-6 rounded-full bg-white shadow transition-transform ${
+                    readerSettings.keepScreenAwake ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
             </div>
           </>
         ) : (
@@ -360,6 +409,34 @@ export const ReaderAppearanceSheet: React.FC<AppearanceSheetProps> = ({
               <div
                 className={`w-6 h-6 rounded-full bg-white shadow transition-transform ${
                   readerSettings.focusBand ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+          <div className="flex items-center justify-between p-3 rounded-2xl bg-[var(--bg-card-muted)]">
+            <div>
+              <div className="text-[14.5px] font-bold flex items-center gap-1.5">
+                <Sun size={16} weight="duotone" className="text-[var(--accent-teal)]" />
+                Keep Screen Awake
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {isWakeLockSupported()
+                  ? 'Prevent screen auto-sleep while reading'
+                  : 'Not supported in this browser'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={!isWakeLockSupported()}
+              onClick={() => update({ keepScreenAwake: !readerSettings.keepScreenAwake })}
+              className={`w-12 h-7 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-40 ${
+                readerSettings.keepScreenAwake ? 'bg-[var(--accent-teal)]' : 'bg-black/20 dark:bg-white/20'
+              }`}
+              aria-label="Toggle Screen Wake Lock"
+            >
+              <div
+                className={`w-6 h-6 rounded-full bg-white shadow transition-transform ${
+                  readerSettings.keepScreenAwake ? 'translate-x-5' : 'translate-x-0'
                 }`}
               />
             </button>
@@ -641,95 +718,361 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
 interface AudioDeckSheetProps {
   open: boolean;
   onClose: () => void;
+  isPdf?: boolean;
   isSpeaking: boolean;
-  speechRate: number;
+  isSynthesizing: boolean;
+  currentSentenceText?: string;
+  audiobookSettings: AudiobookSettings;
+  onChangeAudiobookSettings: (next: AudiobookSettings) => void;
+  cachedModels: Record<'kitten-nano' | 'kitten-mini', boolean>;
+  loadProgress: LoadProgressEvent | null;
+  ttsError: string | null;
   voices: SpeechSynthesisVoice[];
   selectedVoiceUri: string;
   sleepMinutesLeft: number | null;
+  keepScreenAwake: boolean;
+  onToggleKeepScreenAwake: () => void;
   onToggleSpeak: () => void;
-  onStepSpeak: (dir: -1 | 1) => void;
-  onChangeRate: (rate: number) => void;
-  onChangeVoice: (uri: string) => void;
+  onStepSentence: (dir: -1 | 1) => void;
+  onPreviewVoice: (voiceKey: string) => void;
+  previewingVoiceKey: string | null;
+  onChangeDeviceVoice: (uri: string) => void;
   onSetSleepTimer: (mins: number | null) => void;
+  onExportAudiobookWav: () => void;
+  exportProgress: { current: number; total: number } | null;
 }
 
 export const ReaderAudioSheet: React.FC<AudioDeckSheetProps> = ({
   open,
   onClose,
+  isPdf = false,
   isSpeaking,
-  speechRate,
+  isSynthesizing,
+  currentSentenceText,
+  audiobookSettings,
+  onChangeAudiobookSettings,
+  cachedModels,
+  loadProgress,
+  ttsError,
   voices,
   selectedVoiceUri,
   sleepMinutesLeft,
+  keepScreenAwake,
+  onToggleKeepScreenAwake,
   onToggleSpeak,
-  onStepSpeak,
-  onChangeRate,
-  onChangeVoice,
+  onStepSentence,
+  onPreviewVoice,
+  previewingVoiceKey,
+  onChangeDeviceVoice,
   onSetSleepTimer,
+  onExportAudiobookWav,
+  exportProgress,
 }) => {
   const [volumes, setVolumes] = useState<Record<SoundscapeId, number>>(() =>
     ambience.getVolumes()
   );
+  const [genderFilter, setGenderFilter] = useState<'all' | VoiceGender>('all');
 
   const updateVolume = (id: SoundscapeId, val: number) => {
     ambience.setVolume(id, val);
     setVolumes(ambience.getVolumes());
   };
 
+  const updateAb = (patch: Partial<AudiobookSettings>) =>
+    onChangeAudiobookSettings({ ...audiobookSettings, ...patch });
+
+  const isKitten = audiobookSettings.engine !== 'device';
+  const activeVoice = resolveVoiceForEngine(audiobookSettings.voiceKey, audiobookSettings.engine);
+
+  const visibleKittenVoices = useMemo(
+    () =>
+      KITTEN_VOICES.filter((v) => {
+        if (audiobookSettings.engine !== 'kitten-mini' && v.miniOnly) return false;
+        if (genderFilter !== 'all' && v.gender !== genderFilter) return false;
+        return true;
+      }),
+    [audiobookSettings.engine, genderFilter]
+  );
+
+  const wakeSupported = isWakeLockSupported();
+
   return (
-    <GlassSheet open={open} onClose={onClose} title="Audio & Soundscapes">
-      <div className="space-y-5">
-        {/* TTS Audiobook Narrator */}
-        <div className="p-4 rounded-3xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)] space-y-3.5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 font-bold text-[15px]">
-              <SpeakerHigh size={19} weight="fill" className="text-[var(--accent-teal)]" />
-              <span>Read Aloud Narrator</span>
+    <GlassSheet open={open} onClose={onClose} title="Audiobook Studio">
+      <div className="space-y-4">
+        {/* Hero Audiobook Player Card */}
+        <div className="p-4 rounded-3xl bg-gradient-to-br from-[var(--accent-teal)]/14 via-[var(--bg-card-muted)] to-[var(--bg-card-muted)] border border-[var(--accent-teal)]/20 space-y-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-[var(--accent-teal)] text-white flex items-center justify-center shrink-0 shadow-sm">
+                {isSpeaking ? (
+                  <div className="flex items-end gap-[2.5px] h-4">
+                    <span className="w-[3px] h-full rounded-full bg-white eq-bar-1 origin-bottom" />
+                    <span className="w-[3px] h-full rounded-full bg-white eq-bar-2 origin-bottom" />
+                    <span className="w-[3px] h-full rounded-full bg-white eq-bar-3 origin-bottom" />
+                  </div>
+                ) : (
+                  <Headphones size={20} weight="fill" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="text-[14.5px] font-bold truncate">
+                  {isKitten ? `${activeVoice.name} · ${activeVoice.style}` : 'Device Voice'}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)] truncate">
+                  {isKitten
+                    ? `${KITTEN_MODELS[audiobookSettings.engine as 'kitten-nano' | 'kitten-mini'].label} · ${
+                        audiobookSettings.modulation === 'expressive'
+                          ? 'Expressive Audiobook'
+                          : audiobookSettings.modulation === 'calm'
+                            ? 'Calm Storyteller'
+                            : 'Neutral Pace'
+                      }`
+                    : 'Built-in browser speech synthesizer'}
+                </div>
+              </div>
             </div>
+
             {sleepMinutesLeft !== null && (
-              <span className="text-[11.5px] font-semibold px-2.5 py-0.5 rounded-full bg-[var(--accent-teal-soft)] text-[var(--accent-teal)]">
-                Sleep {sleepMinutesLeft}m
+              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] shrink-0 flex items-center gap-1">
+                <MoonStars size={12} weight="fill" />
+                {sleepMinutesLeft}m
               </span>
             )}
           </div>
 
-          <div className="flex items-center justify-center gap-5 py-1">
+          {currentSentenceText && (
+            <div className="px-3 py-2 rounded-2xl bg-[var(--bg-card)]/75 border border-[var(--border-hairline)] text-[12.5px] text-[var(--text-secondary)] line-clamp-2 italic">
+              “{currentSentenceText}”
+            </div>
+          )}
+
+          {/* Model Download / Init Progress */}
+          {loadProgress && loadProgress.progress < 1 && (
+            <div className="space-y-1.5 px-1">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--accent-teal)]">
+                <span>{loadProgress.stage}</span>
+                <span className="tabular-nums">{Math.round(loadProgress.progress * 100)}%</span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[var(--accent-teal)] transition-all duration-200"
+                  style={{ width: `${Math.max(4, Math.round(loadProgress.progress * 100))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {ttsError && (
+            <div className="px-3 py-2 rounded-xl bg-red-500/12 text-red-500 text-[12px] font-medium">
+              {ttsError}
+            </div>
+          )}
+
+          {/* Transport Controls */}
+          <div className="flex items-center justify-center gap-5 pt-0.5">
             <button
               type="button"
-              onClick={() => onStepSpeak(-1)}
+              onClick={() => onStepSentence(-1)}
               className="w-11 h-11 rounded-full bg-[var(--bg-card)] flex items-center justify-center glass-press cursor-pointer shadow-xs"
-              aria-label="Previous paragraph"
+              aria-label="Previous sentence"
             >
               <SkipBack size={19} weight="fill" />
             </button>
             <button
               type="button"
               onClick={onToggleSpeak}
-              className="w-14 h-14 rounded-full bg-[var(--accent-teal)] text-white flex items-center justify-center glass-press cursor-pointer shadow-md"
-              aria-label={isSpeaking ? 'Pause reading aloud' : 'Start reading aloud'}
+              className="w-14 h-14 rounded-full bg-[var(--accent-teal)] text-white flex items-center justify-center glass-press cursor-pointer shadow-lg"
+              aria-label={isSpeaking ? 'Pause audiobook' : 'Start audiobook'}
             >
-              {isSpeaking ? <Pause size={24} weight="fill" /> : <Play size={24} weight="fill" />}
+              {isSynthesizing && !isSpeaking ? (
+                <div className="w-5 h-5 rounded-full border-2 border-white/40 border-t-white animate-spin" />
+              ) : isSpeaking ? (
+                <Pause size={24} weight="fill" />
+              ) : (
+                <Play size={24} weight="fill" />
+              )}
             </button>
             <button
               type="button"
-              onClick={() => onStepSpeak(1)}
+              onClick={() => onStepSentence(1)}
               className="w-11 h-11 rounded-full bg-[var(--bg-card)] flex items-center justify-center glass-press cursor-pointer shadow-xs"
-              aria-label="Next paragraph"
+              aria-label="Next sentence"
             >
               <SkipForward size={19} weight="fill" />
             </button>
           </div>
+        </div>
 
+        {/* KittenTTS 2 Engine Selector */}
+        <div>
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+              Voice Engine
+            </span>
+            <span className="text-[11px] text-[var(--text-tertiary)]">
+              Cached locally for offline reading
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                {
+                  id: 'kitten-nano' as TtsEngine,
+                  title: 'Kitten 2 Nano',
+                  sub: cachedModels['kitten-nano'] ? 'Cached ✓' : '17M · ~25 MB',
+                },
+                {
+                  id: 'kitten-mini' as TtsEngine,
+                  title: 'Kitten 2 Mini',
+                  sub: cachedModels['kitten-mini'] ? 'Cached ✓' : '82M · ~54 MB',
+                },
+                {
+                  id: 'device' as TtsEngine,
+                  title: 'Device Voice',
+                  sub: 'Instant OS',
+                },
+              ] as const
+            ).map((opt) => {
+              const selected = audiobookSettings.engine === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => updateAb({ engine: opt.id })}
+                  className={`p-2.5 rounded-2xl border text-left cursor-pointer transition-all ${
+                    selected
+                      ? 'bg-[var(--accent-teal-soft)] border-[var(--accent-teal)] text-[var(--accent-teal)]'
+                      : 'bg-[var(--bg-card-muted)] border-transparent'
+                  }`}
+                >
+                  <div className="text-[12.5px] font-bold leading-tight">{opt.title}</div>
+                  <div className="text-[10.5px] opacity-80 mt-0.5">{opt.sub}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Gender-Filtered Character Voices */}
+        {isKitten ? (
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                Narrator Voices
+              </span>
+              <div className="flex gap-1 p-0.5 rounded-xl bg-[var(--bg-card-muted)]">
+                {(['all', 'female', 'male'] as const).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setGenderFilter(g)}
+                    className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold capitalize cursor-pointer ${
+                      genderFilter === g
+                        ? 'bg-[var(--bg-card)] text-[var(--accent-teal)] shadow-xs'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {visibleKittenVoices.map((v) => {
+                const selected = activeVoice.key === v.key;
+                const isPreviewing = previewingVoiceKey === v.key;
+                return (
+                  <div
+                    key={v.key}
+                    className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2 transition-colors ${
+                      selected
+                        ? 'bg-[var(--accent-teal-soft)] border-[var(--accent-teal)]'
+                        : 'bg-[var(--bg-card-muted)] border-transparent'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => updateAb({ voiceKey: v.key })}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`text-[13.5px] font-bold truncate ${
+                            selected ? 'text-[var(--accent-teal)]' : ''
+                          }`}
+                        >
+                          {v.name}
+                        </span>
+                        <span
+                          className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded-md ${
+                            v.gender === 'female'
+                              ? 'bg-pink-500/12 text-pink-600 dark:text-pink-300'
+                              : 'bg-sky-500/12 text-sky-600 dark:text-sky-300'
+                          }`}
+                        >
+                          {v.gender === 'female' ? 'F' : 'M'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)] truncate mt-0.5">
+                        {v.style}
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateAb({ voiceKey: v.key });
+                        onPreviewVoice(v.key);
+                      }}
+                      aria-label={`Preview ${v.name}`}
+                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer glass-press ${
+                        isPreviewing
+                          ? 'bg-[var(--accent-teal)] text-white'
+                          : 'bg-[var(--bg-card)] text-[var(--accent-teal)]'
+                      }`}
+                    >
+                      <SpeakerHigh size={14} weight={isPreviewing ? 'fill' : 'regular'} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          voices.length > 0 && (
+            <select
+              value={selectedVoiceUri}
+              onChange={(e) => onChangeDeviceVoice(e.target.value)}
+              className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)] text-[13px] outline-none"
+            >
+              {voices.slice(0, 24).map((v) => (
+                <option key={v.voiceURI} value={v.voiceURI}>
+                  {v.name} ({v.lang})
+                </option>
+              ))}
+            </select>
+          )
+        )}
+
+        {/* Voice Modulation, Warmth & Speed */}
+        <div className="p-3.5 rounded-3xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)] space-y-3">
+          <div className="flex items-center gap-1.5 text-[13px] font-bold">
+            <Sliders size={15} className="text-[var(--accent-teal)]" />
+            <span>Voice Modulation & Pacing</span>
+          </div>
+
+          {/* Speed */}
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-semibold text-[var(--text-secondary)]">Speed</span>
-            <div className="flex gap-1.5">
-              {[0.85, 1.0, 1.25, 1.5, 1.8].map((r) => (
+            <span className="text-[12px] font-semibold text-[var(--text-secondary)]">Speed</span>
+            <div className="flex gap-1">
+              {[0.85, 1.0, 1.15, 1.3, 1.5].map((r) => (
                 <button
                   key={r}
                   type="button"
-                  onClick={() => onChangeRate(r)}
-                  className={`px-2.5 py-1 rounded-lg text-[12px] font-semibold cursor-pointer ${
-                    Math.abs(speechRate - r) < 0.05
+                  onClick={() => updateAb({ rate: r })}
+                  className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold cursor-pointer tabular-nums ${
+                    Math.abs(audiobookSettings.rate - r) < 0.04
                       ? 'bg-[var(--accent-teal)] text-white'
                       : 'bg-[var(--bg-card)]'
                   }`}
@@ -740,21 +1083,127 @@ export const ReaderAudioSheet: React.FC<AudioDeckSheetProps> = ({
             </div>
           </div>
 
-          {voices.length > 0 && (
-            <select
-              value={selectedVoiceUri}
-              onChange={(e) => onChangeVoice(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[13px] outline-none"
-            >
-              {voices.slice(0, 20).map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {v.name} ({v.lang})
-                </option>
-              ))}
-            </select>
-          )}
+          {isKitten && (
+            <>
+              {/* Modulation Style */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                  Modulation
+                </span>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      { id: 'expressive' as TtsModulation, label: 'Expressive' },
+                      { id: 'calm' as TtsModulation, label: 'Calm' },
+                      { id: 'neutral' as TtsModulation, label: 'Steady' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => updateAb({ modulation: m.id })}
+                      className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold cursor-pointer ${
+                        audiobookSettings.modulation === m.id
+                          ? 'bg-[var(--accent-teal)] text-white'
+                          : 'bg-[var(--bg-card)]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          <div className="flex items-center justify-between gap-2">
+              {/* Voice Warmth */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                  Tone Warmth
+                </span>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      { id: 'deep' as TtsWarmth, label: 'Deep' },
+                      { id: 'natural' as TtsWarmth, label: 'Natural' },
+                      { id: 'bright' as TtsWarmth, label: 'Bright' },
+                    ] as const
+                  ).map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => updateAb({ warmth: w.id })}
+                      className={`px-2.5 py-1 rounded-lg text-[11.5px] font-semibold cursor-pointer ${
+                        audiobookSettings.warmth === w.id
+                          ? 'bg-[var(--accent-teal)] text-white'
+                          : 'bg-[var(--bg-card)]'
+                      }`}
+                    >
+                      {w.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Dialogue Character Shift */}
+              <div className="flex items-center justify-between pt-1">
+                <div>
+                  <div className="text-[12.5px] font-semibold">Dialogue Character Shift</div>
+                  <div className="text-[11px] text-[var(--text-tertiary)]">
+                    Subtle voice shift for quoted dialogue
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updateAb({ dialogueShift: !audiobookSettings.dialogueShift })}
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                    audiobookSettings.dialogueShift
+                      ? 'bg-[var(--accent-teal)]'
+                      : 'bg-black/20 dark:bg-white/20'
+                  }`}
+                  aria-label="Toggle dialogue character shift"
+                >
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      audiobookSettings.dialogueShift ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Screen Wake Lock + Sleep Timer + WAV Audiobook Export */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between p-3 rounded-2xl bg-[var(--bg-card-muted)]">
+            <div>
+              <div className="text-[13px] font-bold flex items-center gap-1.5">
+                <Sun size={15} weight="duotone" className="text-[var(--accent-teal)]" />
+                Keep Screen Awake
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {wakeSupported
+                  ? 'Keep display on while listening & following along'
+                  : 'Not supported in this browser'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={!wakeSupported}
+              onClick={onToggleKeepScreenAwake}
+              className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-40 ${
+                keepScreenAwake ? 'bg-[var(--accent-teal)]' : 'bg-black/20 dark:bg-white/20'
+              }`}
+              aria-label="Toggle Keep Screen Awake"
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                  keepScreenAwake ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between p-3 rounded-2xl bg-[var(--bg-card-muted)]">
             <span className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
               Sleep Timer
             </span>
@@ -775,6 +1224,22 @@ export const ReaderAudioSheet: React.FC<AudioDeckSheetProps> = ({
               ))}
             </div>
           </div>
+
+          {isKitten && (
+            <button
+              type="button"
+              disabled={Boolean(exportProgress)}
+              onClick={onExportAudiobookWav}
+              className="w-full py-3 rounded-2xl bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] border border-[var(--accent-teal)]/25 font-bold text-[13.5px] flex items-center justify-center gap-2 glass-press cursor-pointer disabled:opacity-70"
+            >
+              <DownloadSimple size={17} weight="bold" />
+              {exportProgress
+                ? `Rendering Audiobook (${exportProgress.current}/${exportProgress.total})…`
+                : isPdf
+                  ? 'Save PDF Page as Audio (.wav)'
+                  : 'Save Chapter as Audiobook (.wav)'}
+            </button>
+          )}
         </div>
 
         {/* Ambient Soundscapes */}

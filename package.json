@@ -12,7 +12,9 @@
     "@phosphor-icons/react": "^2.1.10",
     "idb": "^8.0.3",
     "jszip": "^3.10.1",
+    "onnxruntime-web": "^1.31.1",
     "pdfjs-dist": "^5.4.149",
+    "phonemizer": "^1.2.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

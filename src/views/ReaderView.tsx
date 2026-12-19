@@ -7,17 +7,24 @@ import {
   Copy,
   Export,
   FilePdf,
+  Headphones,
   HighlighterCircle,
   ListBullets,
   MagnifyingGlass,
   MagnifyingGlassPlus,
   Note,
+  Pause,
+  Play,
+  SkipBack,
+  SkipForward,
   SpeakerHigh,
+  Sun,
   Trash,
   X,
 } from '@phosphor-icons/react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type {
+  AudiobookSettings,
   Book,
   Bookmark,
   Highlight,
@@ -38,6 +45,17 @@ import { lookupWord, type WordLookupResult } from '../lib/dictionary';
 import { ambience } from '../lib/ambience';
 import { getPdfBlob } from '../lib/db';
 import { extractCleanPdfPageText, loadPdfFromBlob } from '../lib/pdfRenderer';
+import { splitParagraphSentences, type SentenceSpan } from '../lib/sentences';
+import { useScreenWakeLock } from '../lib/wakeLock';
+import { resolveVoiceForEngine } from '../lib/kittenVoices';
+import {
+  computeSentenceDelivery,
+  encodeWavBlob,
+  getCachedKittenModels,
+  KITTEN_SAMPLE_RATE,
+  kittenClient,
+  type LoadProgressEvent,
+} from '../lib/kittenClient';
 
 interface ReaderViewProps {
   book: Book;
@@ -45,6 +63,7 @@ interface ReaderViewProps {
   initialParagraphIndex?: number;
   initialPdfPage?: number;
   readerSettings: ReaderSettings;
+  audiobookSettings: AudiobookSettings;
   wpm: number;
   highlights: Highlight[];
   bookmarks: Bookmark[];
@@ -58,6 +77,7 @@ interface ReaderViewProps {
     extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean; pdfLayoutMode?: 'scroll' | 'page' }
   ) => void;
   onUpdateReaderSettings: (next: ReaderSettings) => void;
+  onUpdateAudiobookSettings: (next: AudiobookSettings) => void;
   onAddHighlight: (h: Highlight) => Promise<void>;
   onDeleteHighlight: (id: string) => Promise<void>;
   onToggleBookmark: (bm: Bookmark | null, existingId?: string) => Promise<void>;
@@ -114,18 +134,28 @@ function getParagraphOffset(paraEl: HTMLElement, targetNode: Node, targetOffset:
   return total;
 }
 
+interface SpeakingCursor {
+  ci: number;
+  pi: number;
+  si: number;
+  pdfPage?: number;
+  sentence: SentenceSpan;
+}
+
 export const ReaderView: React.FC<ReaderViewProps> = ({
   book,
   initialChapterIndex,
   initialParagraphIndex,
   initialPdfPage,
   readerSettings,
+  audiobookSettings,
   wpm,
   highlights,
   bookmarks,
   onClose,
   onUpdateBookProgress,
   onUpdateReaderSettings,
+  onUpdateAudiobookSettings,
   onAddHighlight,
   onDeleteHighlight,
   onToggleBookmark,
@@ -136,6 +166,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onAddReadingSeconds,
 }) => {
   const isPdfBook = book.sourceType === 'pdf';
+  const wakeLock = useScreenWakeLock(Boolean(readerSettings.keepScreenAwake));
   const [chapterIndex, setChapterIndex] = useState(
     Math.min(book.chapters.length - 1, initialChapterIndex ?? book.currentChapterIndex ?? 0)
   );
@@ -200,13 +231,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [isSwiping, setIsSwiping] = useState(false);
   const [scrubRatio, setScrubRatio] = useState<number | null>(null);
 
-  // TTS Audiobook Narrator
+  // TTS Audiobook Narrator (KittenTTS 2 Nano/Mini + Device fallback + live sentence highlight)
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [speakingParaIndex, setSpeakingParaIndex] = useState<number | null>(null);
-  const [speechRate, setSpeechRate] = useState(1.0);
+  const [isSynthesizing, setIsSynthesizing] = useState(false);
+  const [speakingLoc, setSpeakingLoc] = useState<SpeakingCursor | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [selectedVoiceUri, setSelectedVoiceUri] = useState('');
   const [sleepMinutesLeft, setSleepMinutesLeft] = useState<number | null>(null);
+  const [cachedModels, setCachedModels] = useState<Record<'kitten-nano' | 'kitten-mini', boolean>>({
+    'kitten-nano': false,
+    'kitten-mini': false,
+  });
+  const [loadProgress, setLoadProgress] = useState<LoadProgressEvent | null>(null);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const [previewingVoiceKey, setPreviewingVoiceKey] = useState<string | null>(null);
+  const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null);
+
+  const ttsRunIdRef = useRef(0);
+  const pausedLocRef = useRef<Omit<SpeakingCursor, 'sentence'> | null>(null);
+  const pdfSentencesCacheRef = useRef<Map<number, SentenceSpan[]>>(new Map());
+  const audiobookRef = useRef(audiobookSettings);
+  audiobookRef.current = audiobookSettings;
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const columnsRef = useRef<HTMLDivElement | null>(null);
@@ -514,25 +559,39 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   }, [onAddReadingSeconds]);
 
-  // Load TTS voices cleanly & stop audio on unmount
+  // Load device TTS voices, KittenTTS cache status & progress listener; clean stop on unmount
   useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const loadVoices = () => {
-      const list = window.speechSynthesis.getVoices();
-      const eng = list.filter((v) => v.lang.startsWith('en'));
-      const chosen = eng.length > 0 ? eng : list;
-      setVoices(chosen);
-      if (!selectedVoiceUri && chosen[0]) {
-        const preferred =
-          chosen.find((v) => /samantha|daniel|ava|allison|natural|enhanced/i.test(v.name)) ||
-          chosen[0];
-        setSelectedVoiceUri(preferred.voiceURI);
+    getCachedKittenModels().then(setCachedModels).catch(() => {});
+    const unsubProgress = kittenClient.onLoadProgress((ev) => {
+      setLoadProgress(ev);
+      if (ev.progress >= 1) {
+        getCachedKittenModels().then(setCachedModels).catch(() => {});
       }
-    };
-    loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
+    });
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const loadVoices = () => {
+        const list = window.speechSynthesis.getVoices();
+        const eng = list.filter((v) => v.lang.startsWith('en'));
+        const chosen = eng.length > 0 ? eng : list;
+        setVoices(chosen);
+        if (!selectedVoiceUri && chosen[0]) {
+          const preferred =
+            chosen.find((v) => /samantha|daniel|ava|allison|natural|enhanced/i.test(v.name)) ||
+            chosen[0];
+          setSelectedVoiceUri(preferred.voiceURI);
+        }
+      };
+      loadVoices();
+      window.speechSynthesis.onvoiceschanged = loadVoices;
+    }
+
     return () => {
-      window.speechSynthesis.cancel();
+      unsubProgress();
+      ttsRunIdRef.current += 1;
+      ttsActiveRef.current = false;
+      kittenClient.stopPlayback();
+      window.speechSynthesis?.cancel();
       ambience.stopAll();
     };
   }, []);
@@ -541,10 +600,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   useEffect(() => {
     if (sleepMinutesLeft === null) return;
     if (sleepMinutesLeft <= 0) {
-      window.speechSynthesis?.cancel();
+      ttsRunIdRef.current += 1;
       ttsActiveRef.current = false;
+      kittenClient.stopPlayback();
+      window.speechSynthesis?.cancel();
       setIsSpeaking(false);
-      setSpeakingParaIndex(null);
+      setIsSynthesizing(false);
+      setSpeakingLoc(null);
       ambience.stopAll();
       setSleepMinutesLeft(null);
       return;
@@ -716,113 +778,446 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
-  // TTS Playback
-  const speakParagraph = useCallback(
-    (ci: number, pi: number) => {
-      if (!('speechSynthesis' in window)) return;
-      window.speechSynthesis.cancel();
-      const ch = book.chapters[ci];
-      if (!ch) return;
-      const para = ch.paragraphs[pi];
-      if (!para) {
-        if (ci + 1 < book.chapters.length) {
-          setChapterIndex(ci + 1);
-          setJumpTarget(0);
-          speakParagraph(ci + 1, 0);
-        } else {
-          ttsActiveRef.current = false;
-          setIsSpeaking(false);
-          setSpeakingParaIndex(null);
+  // Audiobook Playback (KittenTTS 2 Nano/Mini with lookahead prefetch + Device fallback)
+  const stopAudiobook = useCallback((clearResumeCursor = false) => {
+    ttsRunIdRef.current += 1;
+    ttsActiveRef.current = false;
+    kittenClient.stopPlayback();
+    window.speechSynthesis?.cancel();
+    setIsSpeaking(false);
+    setIsSynthesizing(false);
+    if (clearResumeCursor) {
+      pausedLocRef.current = null;
+      setSpeakingLoc(null);
+    }
+  }, []);
+
+  const getSentencesForUnit = useCallback(
+    async (ci: number, pi: number, targetPdfPage?: number): Promise<SentenceSpan[]> => {
+      if (pdfOriginalMode) {
+        if (!pdfDoc || !targetPdfPage) return [];
+        const cached = pdfSentencesCacheRef.current.get(targetPdfPage);
+        if (cached) return cached;
+        const page = await pdfDoc.getPage(targetPdfPage);
+        const txt = await extractCleanPdfPageText(page);
+        const spans = splitParagraphSentences(txt);
+        pdfSentencesCacheRef.current.set(targetPdfPage, spans);
+        return spans;
+      }
+      const para = book.chapters[ci]?.paragraphs[pi] || '';
+      return splitParagraphSentences(para);
+    },
+    [pdfOriginalMode, pdfDoc, book.chapters]
+  );
+
+  const resolveAdjacentCursor = useCallback(
+    async (
+      cur: { ci: number; pi: number; si: number; pdfPage?: number },
+      dir: 1 | -1
+    ): Promise<{ ci: number; pi: number; si: number; pdfPage?: number; sentence: SentenceSpan; unitChanged: boolean } | null> => {
+      if (pdfOriginalMode) {
+        if (!pdfDoc) return null;
+        let p = cur.pdfPage || 1;
+        let si = cur.si + dir;
+        while (p >= 1 && p <= pdfDoc.numPages) {
+          const list = await getSentencesForUnit(0, 0, p);
+          if (dir === 1) {
+            const idx = p === (cur.pdfPage || 1) ? si : 0;
+            if (idx >= 0 && idx < list.length) {
+              return { ci: 0, pi: 0, si: idx, pdfPage: p, sentence: list[idx], unitChanged: p !== (cur.pdfPage || 1) };
+            }
+            p += 1;
+          } else {
+            const idx = p === (cur.pdfPage || 1) ? si : list.length - 1;
+            if (idx >= 0 && idx < list.length) {
+              return { ci: 0, pi: 0, si: idx, pdfPage: p, sentence: list[idx], unitChanged: p !== (cur.pdfPage || 1) };
+            }
+            p -= 1;
+          }
         }
-        return;
+        return null;
+      }
+
+      let ci = cur.ci;
+      let pi = cur.pi;
+      let si = cur.si + dir;
+      while (ci >= 0 && ci < book.chapters.length) {
+        const ch = book.chapters[ci];
+        while (pi >= 0 && pi < ch.paragraphs.length) {
+          const list = splitParagraphSentences(ch.paragraphs[pi]);
+          const idx = ci === cur.ci && pi === cur.pi ? si : dir === 1 ? 0 : list.length - 1;
+          if (idx >= 0 && idx < list.length) {
+            return { ci, pi, si: idx, sentence: list[idx], unitChanged: ci !== cur.ci || pi !== cur.pi };
+          }
+          pi += dir;
+        }
+        ci += dir;
+        if (ci >= 0 && ci < book.chapters.length) {
+          pi = dir === 1 ? 0 : Math.max(0, book.chapters[ci].paragraphs.length - 1);
+        }
+      }
+      return null;
+    },
+    [pdfOriginalMode, pdfDoc, book.chapters, getSentencesForUnit]
+  );
+
+  const startAudiobookFrom = useCallback(
+    async (startLoc: { ci: number; pi: number; si: number; pdfPage?: number }) => {
+      const runId = ++ttsRunIdRef.current;
+      kittenClient.stopPlayback();
+      window.speechSynthesis?.cancel();
+      setTtsError(null);
+
+      const ab = audiobookRef.current;
+      if (ab.engine !== 'device') {
+        kittenClient.unlockAudio();
       }
 
       ttsActiveRef.current = true;
       setIsSpeaking(true);
-      setSpeakingParaIndex(pi);
-      if (ci !== chapterIndex) setChapterIndex(ci);
-      setJumpTarget(pi);
 
-      const utter = new SpeechSynthesisUtterance(para);
-      utter.rate = speechRate;
-      const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
-      if (v) utter.voice = v;
+      let cursor: { ci: number; pi: number; si: number; pdfPage?: number; sentence: SentenceSpan; unitChanged: boolean } | null = null;
+      const initialList = await getSentencesForUnit(startLoc.ci, startLoc.pi, startLoc.pdfPage);
+      if (ttsRunIdRef.current !== runId) return;
 
-      utter.onend = () => {
-        if (!ttsActiveRef.current) return;
-        if (pi + 1 < ch.paragraphs.length) {
-          speakParagraph(ci, pi + 1);
-        } else if (ci + 1 < book.chapters.length) {
-          speakParagraph(ci + 1, 0);
-        } else {
-          ttsActiveRef.current = false;
-          setIsSpeaking(false);
-          setSpeakingParaIndex(null);
-        }
-      };
-      window.speechSynthesis.speak(utter);
-    },
-    [book.chapters, chapterIndex, speechRate, voices, selectedVoiceUri]
-  );
-
-  const speakPdfPage = useCallback(
-    async (targetPage: number) => {
-      if (!('speechSynthesis' in window) || !pdfDoc) return;
-      window.speechSynthesis.cancel();
-      const clamped = Math.max(1, Math.min(pdfDoc.numPages, targetPage));
-      ttsActiveRef.current = true;
-      setIsSpeaking(true);
-      jumpToPdfPage(clamped);
-
-      try {
-        const page = await pdfDoc.getPage(clamped);
-        if (!ttsActiveRef.current) return;
-        const pageText = await extractCleanPdfPageText(page);
-        if (!ttsActiveRef.current) return;
-        if (!pageText) {
-          if (clamped < pdfDoc.numPages) {
-            speakPdfPage(clamped + 1);
-          } else {
-            ttsActiveRef.current = false;
-            setIsSpeaking(false);
-          }
-          return;
-        }
-        const utter = new SpeechSynthesisUtterance(pageText);
-        utter.rate = speechRate;
-        const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
-        if (v) utter.voice = v;
-        utter.onend = () => {
-          if (!ttsActiveRef.current) return;
-          if (clamped < pdfDoc.numPages) {
-            speakPdfPage(clamped + 1);
-          } else {
-            ttsActiveRef.current = false;
-            setIsSpeaking(false);
-          }
+      if (initialList.length > 0) {
+        const safeSi = Math.max(0, Math.min(initialList.length - 1, startLoc.si));
+        cursor = {
+          ci: startLoc.ci,
+          pi: startLoc.pi,
+          si: safeSi,
+          pdfPage: startLoc.pdfPage,
+          sentence: initialList[safeSi],
+          unitChanged: false,
         };
-        window.speechSynthesis.speak(utter);
-      } catch {
+      } else {
+        cursor = await resolveAdjacentCursor(
+          { ci: startLoc.ci, pi: startLoc.pi, si: -1, pdfPage: startLoc.pdfPage },
+          1
+        );
+      }
+
+      while (cursor && ttsRunIdRef.current === runId) {
+        const curAb = audiobookRef.current;
+        const activeCursor = cursor;
+        pausedLocRef.current = {
+          ci: activeCursor.ci,
+          pi: activeCursor.pi,
+          si: activeCursor.si,
+          pdfPage: activeCursor.pdfPage,
+        };
+
+        setSpeakingLoc({
+          ci: activeCursor.ci,
+          pi: activeCursor.pi,
+          si: activeCursor.si,
+          pdfPage: activeCursor.pdfPage,
+          sentence: activeCursor.sentence,
+        });
+
+        if (pdfOriginalMode && activeCursor.pdfPage) {
+          if (activeCursor.pdfPage !== pdfPage) {
+            jumpToPdfPage(activeCursor.pdfPage);
+          }
+        } else {
+          if (activeCursor.ci !== chapterIndex) {
+            setChapterIndex(activeCursor.ci);
+            setJumpTarget(activeCursor.pi);
+          }
+        }
+
+        if (curAb.engine === 'device') {
+          if (!('speechSynthesis' in window)) {
+            setTtsError('Device speech synthesis is not supported in this browser.');
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            const utter = new SpeechSynthesisUtterance(activeCursor.sentence.text);
+            utter.rate = curAb.rate;
+            const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
+            if (v) utter.voice = v;
+            utter.onend = () => resolve();
+            utter.onerror = () => resolve();
+            window.speechSynthesis.speak(utter);
+          });
+          if (ttsRunIdRef.current !== runId) return;
+        } else {
+          const modelId = curAb.engine;
+          const voice = resolveVoiceForEngine(curAb.voiceKey, modelId);
+          const delivery = computeSentenceDelivery(activeCursor.sentence, curAb);
+
+          setIsSynthesizing(true);
+          let samples: Float32Array;
+          try {
+            samples = await kittenClient.synthesize({
+              modelId,
+              text: activeCursor.sentence.text,
+              voiceKey: voice.key,
+              speed: delivery.speed,
+              blendVoiceKey: delivery.blendVoiceKey,
+              blendAlpha: delivery.blendAlpha,
+            });
+          } catch (err) {
+            if (ttsRunIdRef.current !== runId) return;
+            setIsSynthesizing(false);
+            setTtsError(
+              err instanceof Error
+                ? `${err.message}. You can switch to Device Voice if offline.`
+                : 'Failed to synthesize speech.'
+            );
+            break;
+          }
+          if (ttsRunIdRef.current !== runId) return;
+          setIsSynthesizing(false);
+
+          // Prefetch next 2 sentences in background for zero-stutter audiobook playback
+          resolveAdjacentCursor(activeCursor, 1).then(async (next1) => {
+            if (!next1 || ttsRunIdRef.current !== runId) return;
+            const latestAb = audiobookRef.current;
+            if (latestAb.engine === 'device') return;
+            const nv = resolveVoiceForEngine(latestAb.voiceKey, latestAb.engine);
+            const nd1 = computeSentenceDelivery(next1.sentence, latestAb);
+            kittenClient.prefetch({
+              modelId: latestAb.engine,
+              text: next1.sentence.text,
+              voiceKey: nv.key,
+              speed: nd1.speed,
+              blendVoiceKey: nd1.blendVoiceKey,
+              blendAlpha: nd1.blendAlpha,
+            });
+            const next2 = await resolveAdjacentCursor(next1, 1);
+            if (!next2 || ttsRunIdRef.current !== runId) return;
+            const nd2 = computeSentenceDelivery(next2.sentence, latestAb);
+            kittenClient.prefetch({
+              modelId: latestAb.engine,
+              text: next2.sentence.text,
+              voiceKey: nv.key,
+              speed: nd2.speed,
+              blendVoiceKey: nd2.blendVoiceKey,
+              blendAlpha: nd2.blendAlpha,
+            });
+          });
+
+          await kittenClient.playSamples(samples, curAb.warmth);
+          if (ttsRunIdRef.current !== runId) return;
+
+          const nextCandidate = await resolveAdjacentCursor(activeCursor, 1);
+          if (ttsRunIdRef.current !== runId) return;
+          if (nextCandidate) {
+            const extraGap = nextCandidate.unitChanged ? 220 : 0;
+            await new Promise((r) => window.setTimeout(r, delivery.pauseMs + extraGap));
+          }
+          if (ttsRunIdRef.current !== runId) return;
+          cursor = nextCandidate;
+          continue;
+        }
+
+        cursor = await resolveAdjacentCursor(activeCursor, 1);
+      }
+
+      if (ttsRunIdRef.current === runId) {
         ttsActiveRef.current = false;
         setIsSpeaking(false);
+        setIsSynthesizing(false);
+        setSpeakingLoc(null);
+        pausedLocRef.current = null;
       }
     },
-    [pdfDoc, jumpToPdfPage, speechRate, voices, selectedVoiceUri]
+    [
+      getSentencesForUnit,
+      resolveAdjacentCursor,
+      pdfOriginalMode,
+      pdfPage,
+      jumpToPdfPage,
+      chapterIndex,
+      voices,
+      selectedVoiceUri,
+    ]
   );
 
-  const toggleSpeak = () => {
-    if (isSpeaking) {
-      window.speechSynthesis?.cancel();
-      ttsActiveRef.current = false;
-      setIsSpeaking(false);
-      setSpeakingParaIndex(null);
-    } else if (pdfOriginalMode) {
-      speakPdfPage(pdfPage);
-    } else {
-      const startPi = speakingParaIndex ?? estimateCurrentParagraph();
-      speakParagraph(chapterIndex, startPi);
+  const toggleSpeak = useCallback(() => {
+    if (isSpeaking || isSynthesizing) {
+      stopAudiobook(false);
+      return;
     }
-  };
+    if (pausedLocRef.current) {
+      const p = pausedLocRef.current;
+      if (pdfOriginalMode ? p.pdfPage === pdfPage : p.ci === chapterIndex) {
+        startAudiobookFrom(p);
+        return;
+      }
+    }
+    if (pdfOriginalMode) {
+      startAudiobookFrom({ ci: 0, pi: 0, si: 0, pdfPage });
+    } else {
+      startAudiobookFrom({ ci: chapterIndex, pi: estimateCurrentParagraph(), si: 0 });
+    }
+  }, [
+    isSpeaking,
+    isSynthesizing,
+    stopAudiobook,
+    pdfOriginalMode,
+    pdfPage,
+    chapterIndex,
+    estimateCurrentParagraph,
+    startAudiobookFrom,
+  ]);
+
+  const handleStepSentence = useCallback(
+    async (dir: -1 | 1) => {
+      const base =
+        speakingLoc ||
+        pausedLocRef.current ||
+        (pdfOriginalMode
+          ? { ci: 0, pi: 0, si: 0, pdfPage }
+          : { ci: chapterIndex, pi: estimateCurrentParagraph(), si: 0 });
+      const target = await resolveAdjacentCursor(base, dir);
+      if (target) {
+        startAudiobookFrom({
+          ci: target.ci,
+          pi: target.pi,
+          si: target.si,
+          pdfPage: target.pdfPage,
+        });
+      }
+    },
+    [
+      speakingLoc,
+      pdfOriginalMode,
+      pdfPage,
+      chapterIndex,
+      estimateCurrentParagraph,
+      resolveAdjacentCursor,
+      startAudiobookFrom,
+    ]
+  );
+
+  const handlePreviewVoice = useCallback(
+    async (voiceKey: string) => {
+      const ab = audiobookRef.current;
+      const modelId = ab.engine === 'device' ? 'kitten-nano' : ab.engine;
+      const voice = resolveVoiceForEngine(voiceKey, modelId);
+      setPreviewingVoiceKey(voice.key);
+      setTtsError(null);
+      kittenClient.unlockAudio();
+
+      try {
+        const samples = await kittenClient.synthesize({
+          modelId,
+          text: `Hello, I'm ${voice.name}. Let's turn the next page together.`,
+          voiceKey: voice.key,
+          speed: ab.rate,
+        });
+        await kittenClient.playSamples(samples, ab.warmth);
+      } catch (err) {
+        setTtsError(err instanceof Error ? err.message : 'Preview failed.');
+      } finally {
+        setPreviewingVoiceKey((cur) => (cur === voice.key ? null : cur));
+      }
+    },
+    []
+  );
+
+  const handleExportAudiobookWav = useCallback(async () => {
+    const ab = audiobookRef.current;
+    if (ab.engine === 'device') return;
+    const modelId = ab.engine;
+    const voice = resolveVoiceForEngine(ab.voiceKey, modelId);
+
+    let allSentences: SentenceSpan[] = [];
+    if (pdfOriginalMode && pdfDoc) {
+      allSentences = await getSentencesForUnit(0, 0, pdfPage);
+    } else {
+      const ch = book.chapters[chapterIndex];
+      if (ch) {
+        for (const para of ch.paragraphs) {
+          allSentences.push(...splitParagraphSentences(para));
+        }
+      }
+    }
+    if (allSentences.length === 0) return;
+
+    setTtsError(null);
+    setExportProgress({ current: 0, total: allSentences.length });
+
+    try {
+      const segments: Float32Array[] = [];
+      let totalSamples = 0;
+
+      for (let i = 0; i < allSentences.length; i++) {
+        setExportProgress({ current: i + 1, total: allSentences.length });
+        const sent = allSentences[i];
+        const delivery = computeSentenceDelivery(sent, ab);
+        const wav = await kittenClient.synthesize({
+          modelId,
+          text: sent.text,
+          voiceKey: voice.key,
+          speed: delivery.speed,
+          blendVoiceKey: delivery.blendVoiceKey,
+          blendAlpha: delivery.blendAlpha,
+        });
+        if (wav.length > 0) {
+          segments.push(wav);
+          totalSamples += wav.length;
+          if (i < allSentences.length - 1) {
+            const gapLen = Math.round((delivery.pauseMs / 1000) * KITTEN_SAMPLE_RATE);
+            const gap = new Float32Array(gapLen);
+            segments.push(gap);
+            totalSamples += gapLen;
+          }
+        }
+      }
+
+      const combined = new Float32Array(totalSamples);
+      let pos = 0;
+      for (const seg of segments) {
+        combined.set(seg, pos);
+        pos += seg.length;
+      }
+
+      const blob = encodeWavBlob(combined, KITTEN_SAMPLE_RATE);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'audiobook';
+      a.href = url;
+      a.download = pdfOriginalMode
+        ? `${slug}-page-${pdfPage}-${voice.key}.wav`
+        : `${slug}-ch${chapterIndex + 1}-${voice.key}.wav`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      setTtsError(err instanceof Error ? err.message : 'Audiobook export failed.');
+    } finally {
+      setExportProgress(null);
+    }
+  }, [pdfOriginalMode, pdfDoc, pdfPage, book.chapters, book.title, chapterIndex, getSentencesForUnit]);
+
+  // Keep active sentence visible (smooth scroll or auto page turn) as audiobook reads
+  useEffect(() => {
+    if (!speakingLoc || pdfOriginalMode) return;
+    const raf = requestAnimationFrame(() => {
+      if (readerSettings.mode === 'scroll') {
+        const container = scrollRef.current;
+        const activeEl = container?.querySelector('[data-tts-active="true"]') as HTMLElement | null;
+        if (activeEl) {
+          activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      } else {
+        const colEl = columnsRef.current;
+        const activeEl = colEl?.querySelector('[data-tts-active="true"]') as HTMLElement | null;
+        if (colEl && activeEl && viewportWidth > 0) {
+          const baseRect = colEl.getBoundingClientRect();
+          const aRect = activeEl.getBoundingClientRect();
+          const relLeft = aRect.left - baseRect.left;
+          const targetPage = Math.max(0, Math.min(chapterTotalPages - 1, Math.floor(relLeft / viewportWidth)));
+          if (targetPage !== localPage) {
+            setLocalPage(targetPage);
+          }
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [speakingLoc, pdfOriginalMode, readerSettings.mode, viewportWidth, chapterTotalPages, localPage]);
 
   // Create Highlight
   const handleCreateHighlight = async (color: HighlightColor, withNote = false) => {
@@ -1063,7 +1458,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {chapter.paragraphs.map((para, pi) => {
         const paraHls = chapterHighlightsByPara.get(pi) || [];
-        const isTtsActive = speakingParaIndex === pi;
+        const activeSentenceRange =
+          speakingLoc &&
+          !speakingLoc.pdfPage &&
+          speakingLoc.ci === chapterIndex &&
+          speakingLoc.pi === pi
+            ? { start: speakingLoc.sentence.start, end: speakingLoc.sentence.end }
+            : null;
         const isDimmed =
           readerSettings.focusBand && focusedParaIndex !== null && focusedParaIndex !== pi;
 
@@ -1087,12 +1488,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               textAlign: readerSettings.textAlign,
               color: palette.fg,
               opacity: isDimmed ? 0.3 : 1,
-              backgroundColor: isTtsActive
-                ? palette.isDark
-                  ? 'rgba(42, 195, 199, 0.16)'
-                  : 'rgba(13, 139, 142, 0.11)'
-                : undefined,
-              borderRadius: isTtsActive ? '8px' : undefined,
             }}
           >
             {renderFormattedParagraph(
@@ -1100,7 +1495,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               paraHls,
               readerSettings.bionicReading,
               readerSettings.bionicStrength,
-              (hl) => setEditingHighlight(hl)
+              (hl) => setEditingHighlight(hl),
+              activeSentenceRange
             )}
           </p>
         );
@@ -1148,10 +1544,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <div className="text-[14.5px] font-semibold tracking-tight truncate max-w-[155px]">
             {book.title}
           </div>
-          {pdfOriginalMode && (
-            <div className="mt-0.5 text-[10.5px] font-semibold opacity-65 flex items-center gap-1">
-              <FilePdf size={11} weight="fill" className="text-[var(--accent-teal)]" />
-              <span>PDF{pdfZoom > 1 ? ` · ${Math.round(pdfZoom * 100)}%` : ''}</span>
+          {(pdfOriginalMode || wakeLock.active) && (
+            <div className="mt-0.5 text-[10.5px] font-semibold opacity-65 flex items-center gap-1.5">
+              {pdfOriginalMode && (
+                <span className="flex items-center gap-1">
+                  <FilePdf size={11} weight="fill" className="text-[var(--accent-teal)]" />
+                  <span>PDF{pdfZoom > 1 ? ` · ${Math.round(pdfZoom * 100)}%` : ''}</span>
+                </span>
+              )}
+              {wakeLock.active && (
+                <span className="flex items-center gap-0.5 text-[var(--accent-teal)]">
+                  <Sun size={10} weight="fill" />
+                  <span>Awake</span>
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -1217,6 +1623,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               layoutMode={pdfLayoutMode}
               zoom={pdfZoom}
               jumpRequest={pdfJumpRequest}
+              activeSentenceHighlight={
+                speakingLoc?.pdfPage
+                  ? { pageNumber: speakingLoc.pdfPage, text: speakingLoc.sentence.text }
+                  : null
+              }
               onPageChange={(p) => {
                 hasInteractedRef.current = true;
                 setPdfPage(p);
@@ -1341,11 +1752,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             )}
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
+                const txt = selectionDraft.text;
+                if (audiobookSettings.engine !== 'device' && cachedModels[audiobookSettings.engine]) {
+                  kittenClient.unlockAudio();
+                  const voice = resolveVoiceForEngine(audiobookSettings.voiceKey, audiobookSettings.engine);
+                  try {
+                    const samples = await kittenClient.synthesize({
+                      modelId: audiobookSettings.engine,
+                      text: txt,
+                      voiceKey: voice.key,
+                      speed: audiobookSettings.rate,
+                    });
+                    await kittenClient.playSamples(samples, audiobookSettings.warmth);
+                    return;
+                  } catch {
+                    // fallback to device speech below
+                  }
+                }
                 if ('speechSynthesis' in window) {
                   window.speechSynthesis.cancel();
-                  const u = new SpeechSynthesisUtterance(selectionDraft.text);
-                  u.rate = speechRate;
+                  const u = new SpeechSynthesisUtterance(txt);
+                  u.rate = audiobookSettings.rate;
                   window.speechSynthesis.speak(u);
                 }
               }}
@@ -1396,6 +1824,81 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <Trash size={15} />
               Remove
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Liquid Glass Audiobook Mini-Player */}
+      {(isSpeaking || isSynthesizing || speakingLoc) && !showAudio && !selectionDraft && !editingHighlight && (
+        <div className="px-4 pb-2 z-20">
+          <div
+            className={`max-w-[460px] mx-auto rounded-full px-3 py-1.5 flex items-center gap-2.5 shadow-lg ${
+              palette.isDark ? 'liquid-glass-reader-dark' : 'liquid-glass-reader'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setShowAudio(true)}
+              className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
+            >
+              <span className="w-7 h-7 rounded-full bg-[var(--accent-teal)] text-white flex items-center justify-center shrink-0">
+                {isSpeaking ? (
+                  <span className="flex items-end gap-[2px] h-3">
+                    <span className="w-[2px] h-full rounded-full bg-white eq-bar-1 origin-bottom" />
+                    <span className="w-[2px] h-full rounded-full bg-white eq-bar-2 origin-bottom" />
+                    <span className="w-[2px] h-full rounded-full bg-white eq-bar-3 origin-bottom" />
+                  </span>
+                ) : (
+                  <Headphones size={14} weight="fill" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[11px] font-bold text-[var(--accent-teal)] leading-tight truncate">
+                  {audiobookSettings.engine === 'device'
+                    ? 'Device Voice'
+                    : resolveVoiceForEngine(audiobookSettings.voiceKey, audiobookSettings.engine).name}
+                  {isSynthesizing ? ' · Generating…' : ''}
+                </span>
+                <span className="block text-[11.5px] opacity-75 truncate leading-tight">
+                  {speakingLoc?.sentence.text || 'Preparing audiobook…'}
+                </span>
+              </span>
+            </button>
+
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleStepSentence(-1)}
+                aria-label="Previous sentence"
+                className="w-8 h-8 rounded-full flex items-center justify-center glass-press cursor-pointer"
+              >
+                <SkipBack size={15} weight="fill" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleSpeak}
+                aria-label={isSpeaking ? 'Pause audiobook' : 'Resume audiobook'}
+                className="w-8 h-8 rounded-full bg-[var(--accent-teal)] text-white flex items-center justify-center glass-press cursor-pointer"
+              >
+                {isSpeaking ? <Pause size={15} weight="fill" /> : <Play size={15} weight="fill" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStepSentence(1)}
+                aria-label="Next sentence"
+                className="w-8 h-8 rounded-full flex items-center justify-center glass-press cursor-pointer"
+              >
+                <SkipForward size={15} weight="fill" />
+              </button>
+              <button
+                type="button"
+                onClick={() => stopAudiobook(true)}
+                aria-label="Stop audiobook"
+                className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 cursor-pointer"
+              >
+                <X size={14} weight="bold" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1557,41 +2060,54 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       <ReaderAudioSheet
         open={showAudio}
         onClose={() => setShowAudio(false)}
+        isPdf={pdfOriginalMode}
         isSpeaking={isSpeaking}
-        speechRate={speechRate}
+        isSynthesizing={isSynthesizing}
+        currentSentenceText={speakingLoc?.sentence.text}
+        audiobookSettings={audiobookSettings}
+        onChangeAudiobookSettings={(nextAb) => {
+          audiobookRef.current = nextAb;
+          onUpdateAudiobookSettings(nextAb);
+          if (isSpeaking && speakingLoc) {
+            startAudiobookFrom({
+              ci: speakingLoc.ci,
+              pi: speakingLoc.pi,
+              si: speakingLoc.si,
+              pdfPage: speakingLoc.pdfPage,
+            });
+          }
+        }}
+        cachedModels={cachedModels}
+        loadProgress={loadProgress}
+        ttsError={ttsError}
         voices={voices}
         selectedVoiceUri={selectedVoiceUri}
         sleepMinutesLeft={sleepMinutesLeft}
+        keepScreenAwake={Boolean(readerSettings.keepScreenAwake)}
+        onToggleKeepScreenAwake={() =>
+          onUpdateReaderSettings({
+            ...readerSettings,
+            keepScreenAwake: !readerSettings.keepScreenAwake,
+          })
+        }
         onToggleSpeak={toggleSpeak}
-        onStepSpeak={(dir) => {
-          if (pdfOriginalMode) {
-            speakPdfPage(pdfPage + dir);
-            return;
-          }
-          const base = speakingParaIndex ?? estimateCurrentParagraph();
-          speakParagraph(chapterIndex, Math.max(0, base + dir));
-        }}
-        onChangeRate={(r) => {
-          setSpeechRate(r);
-          if (isSpeaking) {
-            if (pdfOriginalMode) {
-              speakPdfPage(pdfPage);
-            } else if (speakingParaIndex !== null) {
-              speakParagraph(chapterIndex, speakingParaIndex);
-            }
-          }
-        }}
-        onChangeVoice={(uri) => {
+        onStepSentence={handleStepSentence}
+        onPreviewVoice={handlePreviewVoice}
+        previewingVoiceKey={previewingVoiceKey}
+        onChangeDeviceVoice={(uri) => {
           setSelectedVoiceUri(uri);
-          if (isSpeaking) {
-            if (pdfOriginalMode) {
-              speakPdfPage(pdfPage);
-            } else if (speakingParaIndex !== null) {
-              speakParagraph(chapterIndex, speakingParaIndex);
-            }
+          if (isSpeaking && speakingLoc) {
+            startAudiobookFrom({
+              ci: speakingLoc.ci,
+              pi: speakingLoc.pi,
+              si: speakingLoc.si,
+              pdfPage: speakingLoc.pdfPage,
+            });
           }
         }}
         onSetSleepTimer={setSleepMinutesLeft}
+        onExportAudiobookWav={handleExportAudiobookWav}
+        exportProgress={exportProgress}
       />
 
       <ReaderSearchSheet

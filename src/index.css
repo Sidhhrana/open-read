@@ -280,3 +280,59 @@
 .textLayer.selecting .endOfContent {
   top: 0;
 }
+
+/* Live sentence reading highlight (books & PDFs) */
+.tts-active-sentence {
+  background: linear-gradient(
+    104deg,
+    rgba(13, 139, 142, 0.16) 0%,
+    rgba(42, 195, 199, 0.24) 50%,
+    rgba(13, 139, 142, 0.16) 100%
+  );
+  border-radius: 5px;
+  padding: 1px 3px;
+  margin: -1px -3px;
+  box-shadow: inset 0 -2px 0 rgba(13, 139, 142, 0.55);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 180ms ease;
+}
+
+.dark .tts-active-sentence {
+  background: linear-gradient(
+    104deg,
+    rgba(42, 195, 199, 0.22) 0%,
+    rgba(42, 195, 199, 0.34) 50%,
+    rgba(42, 195, 199, 0.22) 100%
+  );
+  box-shadow: inset 0 -2px 0 rgba(42, 195, 199, 0.72);
+}
+
+.pdf-tts-highlight {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  border-radius: 4px;
+  background: rgba(13, 139, 142, 0.19);
+  box-shadow: inset 0 -2px 0 rgba(13, 139, 142, 0.65);
+  transition: all 160ms ease;
+}
+
+@keyframes eq-bar {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.eq-bar-1 {
+  animation: eq-bar 0.9s ease-in-out infinite;
+}
+.eq-bar-2 {
+  animation: eq-bar 0.7s ease-in-out 0.18s infinite;
+}
+.eq-bar-3 {
+  animation: eq-bar 0.85s ease-in-out 0.35s infinite;
+}

@@ -7,6 +7,87 @@ interface PageSize {
   height: number;
 }
 
+interface PdfHighlightRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function findSentenceRectsInTextLayer(
+  surfaceEl: HTMLElement,
+  textLayerEl: HTMLElement,
+  sentenceText: string
+): PdfHighlightRect[] {
+  const normQuery = sentenceText.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (normQuery.length < 3) return [];
+
+  const walker = document.createTreeWalker(textLayerEl, NodeFilter.SHOW_TEXT);
+  const chars: { node: Text; offset: number }[] = [];
+  let normStream = '';
+
+  let tNode: Node | null;
+  while ((tNode = walker.nextNode())) {
+    const txt = tNode.textContent || '';
+    for (let i = 0; i < txt.length; i++) {
+      const ch = txt[i].toLowerCase();
+      if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+        normStream += ch;
+        chars.push({ node: tNode as Text, offset: i });
+      }
+    }
+  }
+
+  if (normStream.length === 0) return [];
+  let idx = normStream.indexOf(normQuery);
+  let matchLen = normQuery.length;
+  if (idx === -1 && normQuery.length > 24) {
+    const prefix = normQuery.slice(0, 24);
+    idx = normStream.indexOf(prefix);
+    matchLen = Math.min(normQuery.length, normStream.length - idx);
+  }
+  if (idx === -1) return [];
+
+  const startPos = chars[idx];
+  const endPos = chars[Math.min(chars.length - 1, idx + matchLen - 1)];
+  if (!startPos || !endPos) return [];
+
+  const range = document.createRange();
+  range.setStart(startPos.node, startPos.offset);
+  range.setEnd(endPos.node, endPos.offset + 1);
+
+  const surfaceRect = surfaceEl.getBoundingClientRect();
+  const rawRects = Array.from(range.getClientRects())
+    .map((r) => ({
+      left: r.left - surfaceRect.left,
+      top: r.top - surfaceRect.top,
+      width: r.width,
+      height: r.height,
+    }))
+    .filter((r) => r.width > 1 && r.height > 2);
+
+  // Merge adjacent rects on the same visual line
+  const merged: PdfHighlightRect[] = [];
+  for (const r of rawRects) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      Math.abs(prev.top - r.top) < Math.max(4, prev.height * 0.45) &&
+      r.left <= prev.left + prev.width + 12
+    ) {
+      const right = Math.max(prev.left + prev.width, r.left + r.width);
+      const bottom = Math.max(prev.top + prev.height, r.top + r.height);
+      prev.left = Math.min(prev.left, r.left);
+      prev.top = Math.min(prev.top, r.top);
+      prev.width = right - prev.left;
+      prev.height = bottom - prev.top;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
 interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
   pageNumber: number;
@@ -14,6 +95,7 @@ interface PdfPageCanvasProps {
   cssHeight: number;
   cssScale: number;
   shouldRender: boolean;
+  activeSentenceText?: string | null;
   onJumpToPage: (page: number) => void;
 }
 
@@ -24,12 +106,15 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   cssHeight,
   cssScale,
   shouldRender,
+  activeSentenceText,
   onJumpToPage,
 }) => {
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const [links, setLinks] = useState<PdfPageLink[]>([]);
   const [renderedOnce, setRenderedOnce] = useState(false);
+  const [ttsRects, setTtsRects] = useState<PdfHighlightRect[]>([]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -70,13 +155,42 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [pdfDoc, pageNumber, cssScale, shouldRender]);
 
+  useEffect(() => {
+    if (!renderedOnce || !activeSentenceText || !surfaceRef.current || !textLayerRef.current) {
+      setTtsRects([]);
+      return;
+    }
+    const rects = findSentenceRectsInTextLayer(
+      surfaceRef.current,
+      textLayerRef.current,
+      activeSentenceText
+    );
+    setTtsRects(rects);
+  }, [renderedOnce, activeSentenceText, cssScale]);
+
   return (
     <div
+      ref={surfaceRef}
       data-pdf-page={pageNumber}
       className="pdf-page-surface relative bg-white shadow-[0_6px_24px_rgba(0,0,0,0.14)] ring-1 ring-black/8 rounded-[3px] overflow-hidden shrink-0 select-text"
       style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
     >
       <canvas ref={canvasRef} className="block w-full h-full bg-white" />
+
+      {ttsRects.map((rect, idx) => (
+        <div
+          key={`tts-rect-${idx}`}
+          data-pdf-tts-active={idx === 0 ? 'true' : undefined}
+          className="pdf-tts-highlight"
+          style={{
+            left: `${rect.left - 2}px`,
+            top: `${rect.top - 1}px`,
+            width: `${rect.width + 4}px`,
+            height: `${rect.height + 2}px`,
+          }}
+        />
+      ))}
+
       <div ref={textLayerRef} className="textLayer" />
 
       {links.length > 0 && (
@@ -137,6 +251,7 @@ interface PdfDocumentViewerProps {
   layoutMode: 'scroll' | 'page';
   zoom: number;
   jumpRequest: { page: number; seq: number } | null;
+  activeSentenceHighlight?: { pageNumber: number; text: string } | null;
   onPageChange: (page: number) => void;
   onToggleChrome: () => void;
 }
@@ -147,6 +262,7 @@ export const PdfDocumentViewer: React.FC<PdfDocumentViewerProps> = ({
   layoutMode,
   zoom,
   jumpRequest,
+  activeSentenceHighlight,
   onPageChange,
   onToggleChrome,
 }) => {
@@ -302,6 +418,24 @@ export const PdfDocumentViewer: React.FC<PdfDocumentViewerProps> = ({
     }
   }, [zoom, layoutMode, scrollToPageNumber]);
 
+  // Smoothly keep the live-highlighted TTS sentence centered while reading aloud
+  useEffect(() => {
+    if (layoutMode !== 'scroll' || !activeSentenceHighlight) return;
+    const raf = requestAnimationFrame(() => {
+      const container = containerRef.current;
+      if (!container) return;
+      const activeEl = container.querySelector('[data-pdf-tts-active="true"]') as HTMLElement | null;
+      if (activeEl) {
+        const cRect = container.getBoundingClientRect();
+        const aRect = activeEl.getBoundingClientRect();
+        if (aRect.top < cRect.top + 60 || aRect.bottom > cRect.bottom - 80) {
+          activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeSentenceHighlight, layoutMode]);
+
   // Observe visible + near-viewport pages in continuous scroll mode for lazy canvas lifecycle
   useEffect(() => {
     if (layoutMode !== 'scroll') return;
@@ -438,6 +572,11 @@ export const PdfDocumentViewer: React.FC<PdfDocumentViewerProps> = ({
               cssHeight={layout.cssHeight}
               cssScale={layout.cssScale}
               shouldRender
+              activeSentenceText={
+                activeSentenceHighlight?.pageNumber === safePage
+                  ? activeSentenceHighlight.text
+                  : null
+              }
               onJumpToPage={(p) => onPageChange(Math.max(1, Math.min(numPages, p)))}
             />
           )}
@@ -475,6 +614,11 @@ export const PdfDocumentViewer: React.FC<PdfDocumentViewerProps> = ({
                 cssHeight={layout.cssHeight}
                 cssScale={layout.cssScale}
                 shouldRender={shouldRender}
+                activeSentenceText={
+                  activeSentenceHighlight?.pageNumber === layout.pageNumber
+                    ? activeSentenceHighlight.text
+                    : null
+                }
                 onJumpToPage={(p) => {
                   const clamped = Math.max(1, Math.min(numPages, p));
                   onPageChange(clamped);

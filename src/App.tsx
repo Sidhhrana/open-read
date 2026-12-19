@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   AppSettings,
   AppStats,
+  AudiobookSettings,
   Book,
   Bookmark,
   Highlight,
@@ -286,6 +287,14 @@ export function App() {
     });
   }, []);
 
+  const handleUpdateAudiobookSettings = useCallback((nextAb: AudiobookSettings) => {
+    setSettings((prev) => {
+      const next = { ...prev, audiobook: nextAb };
+      saveSettings(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const handleUpdateStats = useCallback(async (next: AppStats) => {
     setStats(next);
     await saveStats(next);
@@ -398,12 +407,14 @@ export function App() {
           initialParagraphIndex={readerState?.paragraphIndex}
           initialPdfPage={readerState?.pdfPage}
           readerSettings={settings.reader}
+          audiobookSettings={settings.audiobook || DEFAULT_SETTINGS.audiobook!}
           wpm={stats.wordsPerMinute}
           highlights={highlights}
           bookmarks={bookmarks}
           onClose={() => setReaderState(null)}
           onUpdateBookProgress={handleUpdateBookProgress}
           onUpdateReaderSettings={handleUpdateReaderSettings}
+          onUpdateAudiobookSettings={handleUpdateAudiobookSettings}
           onAddHighlight={handleSaveHighlight}
           onDeleteHighlight={handleDeleteHighlight}
           onToggleBookmark={handleToggleBookmark}

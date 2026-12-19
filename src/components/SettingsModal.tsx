@@ -3,7 +3,6 @@ import {
   Check,
   DeviceMobile,
   DownloadSimple,
-  Export,
   Moon,
   Sun,
   UploadSimple,
@@ -11,6 +10,7 @@ import {
 import type { AppSettings, AppStats } from '../types';
 import { GlassSheet } from './LiquidGlass';
 import { exportFullBackup, importFullBackup, shiftDateKey } from '../lib/db';
+import { isWakeLockSupported } from '../lib/wakeLock';
 
 interface SettingsModalProps {
   open: boolean;
@@ -124,6 +124,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Keep Screen Awake (Screen Wake Lock) */}
+        <div className="flex items-center justify-between p-3.5 rounded-2xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)]">
+          <div className="pr-3">
+            <div className="text-[14.5px] font-bold">Screen Wake Lock</div>
+            <div className="text-[12px] text-[var(--text-secondary)]">
+              {isWakeLockSupported()
+                ? 'Prevent screen auto-sleep while reading or listening'
+                : 'Not supported in this browser'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={!isWakeLockSupported()}
+            onClick={() =>
+              onUpdateSettings({
+                ...settings,
+                reader: {
+                  ...settings.reader,
+                  keepScreenAwake: !settings.reader.keepScreenAwake,
+                },
+              })
+            }
+            className={`w-12 h-7 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 disabled:opacity-40 ${
+              settings.reader.keepScreenAwake
+                ? 'bg-[var(--accent-teal)]'
+                : 'bg-black/20 dark:bg-white/20'
+            }`}
+            aria-label="Toggle Screen Wake Lock"
+          >
+            <div
+              className={`w-6 h-6 rounded-full bg-white shadow transition-transform ${
+                settings.reader.keepScreenAwake ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
         </div>
 
         {/* Daily Goal */}

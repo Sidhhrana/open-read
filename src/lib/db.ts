@@ -53,6 +53,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
     bionicStrength: 2,
     focusBand: false,
     textAlign: 'left',
+    keepScreenAwake: false,
+  },
+  audiobook: {
+    engine: 'kitten-nano',
+    voiceKey: 'eleanor',
+    rate: 1.0,
+    modulation: 'expressive',
+    dialogueShift: true,
+    warmth: 'natural',
   },
 };
 
@@ -251,8 +260,19 @@ export async function saveStats(stats: AppStats): Promise<void> {
 
 export async function getSettings(): Promise<AppSettings> {
   const db = await getDB();
-  const s = (await db.get('meta', 'settings')) as AppSettings | undefined;
-  return s || DEFAULT_SETTINGS;
+  const s = (await db.get('meta', 'settings')) as Partial<AppSettings> | undefined;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...s,
+    reader: {
+      ...DEFAULT_SETTINGS.reader,
+      ...(s?.reader || {}),
+    },
+    audiobook: {
+      ...DEFAULT_SETTINGS.audiobook!,
+      ...(s?.audiobook || {}),
+    },
+  };
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
