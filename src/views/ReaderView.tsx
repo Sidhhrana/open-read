@@ -1065,6 +1065,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const handleStepSentence = useCallback(
     async (dir: -1 | 1) => {
+      if (audiobookRef.current.engine !== 'device') {
+        kittenClient.unlockAudio();
+      }
       const base =
         speakingLoc ||
         pausedLocRef.current ||
@@ -2067,6 +2070,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         audiobookSettings={audiobookSettings}
         onChangeAudiobookSettings={(nextAb) => {
           audiobookRef.current = nextAb;
+          setTtsError(null);
           onUpdateAudiobookSettings(nextAb);
           if (isSpeaking && speakingLoc) {
             startAudiobookFrom({

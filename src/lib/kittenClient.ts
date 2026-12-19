@@ -76,10 +76,13 @@ export async function getCachedKittenModels(): Promise<Record<'kitten-nano' | 'k
   if (typeof caches === 'undefined') return result;
   try {
     const cache = await caches.open(CACHE_NAME);
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
     for (const id of ['kitten-nano', 'kitten-mini'] as const) {
       const spec = KITTEN_MODELS[id];
-      const url = `https://huggingface.co/${spec.repoId}/resolve/main/${spec.modelFile}`;
-      const match = await cache.match(url);
+      const proxyUrl = origin ? `${origin}/hf/${spec.repoId}/resolve/main/${spec.modelFile}` : '';
+      const directUrl = `https://huggingface.co/${spec.repoId}/resolve/main/${spec.modelFile}`;
+      const match =
+        (proxyUrl ? await cache.match(proxyUrl) : undefined) || (await cache.match(directUrl));
       result[id] = Boolean(match);
     }
   } catch {

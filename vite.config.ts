@@ -3,9 +3,23 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const hfProxyConfig = {
+  '/hf': {
+    target: 'https://huggingface.co',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/hf/, ''),
+  },
+};
+
 export default defineConfig({
   worker: {
     format: 'es',
+  },
+  server: {
+    proxy: hfProxyConfig,
+  },
+  preview: {
+    proxy: hfProxyConfig,
   },
   plugins: [
     react(),
@@ -57,7 +71,12 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         cleanupOutdatedCaches: true,
-        navigateFallbackDenylist: [/^\/sw\.js$/, /^\/registerSW\.js$/, /^\/manifest\.webmanifest$/],
+        navigateFallbackDenylist: [
+          /^\/sw\.js$/,
+          /^\/registerSW\.js$/,
+          /^\/manifest\.webmanifest$/,
+          /^\/hf\//,
+        ],
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,mjs,json}'],
         maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
         runtimeCaching: [

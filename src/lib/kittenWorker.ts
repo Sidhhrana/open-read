@@ -25,67 +25,115 @@ let vocab: Record<string, number> | null = null;
 let cmu: Record<string, string> | null = null;
 let loadingPromise: Promise<void> | null = null;
 
-function hfUrl(repoId: string, file: string): string {
+function hfProxyUrl(repoId: string, file: string): string {
+  return new URL(`/hf/${repoId}/resolve/main/${file}`, workerSelf.location.href).toString();
+}
+
+function hfDirectUrl(repoId: string, file: string): string {
   return `https://huggingface.co/${repoId}/resolve/main/${file}`;
 }
 
+async function fetchResponseWithFallback(
+  proxyUrl: string,
+  directUrl: string,
+  label: string
+): Promise<{ res: Response; cacheKey: string }> {
+  let proxyErr: unknown = null;
+  try {
+    const res = await fetch(proxyUrl, { credentials: 'same-origin' });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && !ct.includes('text/html')) {
+      return { res, cacheKey: proxyUrl };
+    }
+  } catch (err) {
+    proxyErr = err;
+  }
+
+  try {
+    const res = await fetch(directUrl, { mode: 'cors' });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return { res, cacheKey: directUrl };
+  } catch (directErr) {
+    const reason =
+      directErr instanceof Error
+        ? directErr.message
+        : proxyErr instanceof Error
+          ? proxyErr.message
+          : 'Network error';
+    throw new Error(`Failed to fetch ${label} (${reason})`);
+  }
+}
+
 async function fetchCachedBytes(
-  url: string,
+  repoId: string,
+  file: string,
   label: string,
   onProgress: (ratio: number) => void
 ): Promise<ArrayBuffer> {
+  const proxyUrl = hfProxyUrl(repoId, file);
+  const directUrl = hfDirectUrl(repoId, file);
+
   const cache = typeof caches !== 'undefined' ? await caches.open(CACHE_NAME).catch(() => null) : null;
   if (cache) {
-    const hit = await cache.match(url);
-    if (hit) {
-      onProgress(1);
-      return hit.arrayBuffer();
+    try {
+      const hit = (await cache.match(proxyUrl)) || (await cache.match(directUrl));
+      if (hit) {
+        onProgress(1);
+        return await hit.arrayBuffer();
+      }
+    } catch {
+      // Cache read failed (e.g. restricted private storage); proceed with network fetch
     }
   }
 
-  const res = await fetch(url, { mode: 'cors' });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${label} (${res.status})`);
-  }
+  const { res, cacheKey } = await fetchResponseWithFallback(proxyUrl, directUrl, label);
 
   const total = Number(res.headers.get('content-length')) || 0;
-  if (!res.body || total <= 0) {
+  let bytes: Uint8Array;
+
+  if (!res.body || typeof res.body.getReader !== 'function' || total <= 0) {
     const buf = await res.arrayBuffer();
-    if (cache) {
-      await cache.put(url, new Response(buf.slice(0), { headers: { 'Content-Type': 'application/octet-stream' } })).catch(() => {});
+    bytes = new Uint8Array(buf);
+  } else {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress(Math.min(0.99, received / total));
+      }
     }
-    onProgress(1);
-    return buf;
-  }
 
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      received += value.byteLength;
-      onProgress(Math.min(0.99, received / total));
+    bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const ch of chunks) {
+      bytes.set(ch, offset);
+      offset += ch.byteLength;
     }
-  }
-
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const ch of chunks) {
-    merged.set(ch, offset);
-    offset += ch.byteLength;
   }
 
   if (cache) {
-    await cache
-      .put(url, new Response(merged.buffer.slice(0), { headers: { 'Content-Type': 'application/octet-stream' } }))
-      .catch(() => {});
+    try {
+      await cache.put(
+        cacheKey,
+        new Response(new Uint8Array(bytes), {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+    } catch {
+      // Ignore cache quota failures on constrained mobile devices
+    }
   }
+
   onProgress(1);
-  return merged.buffer;
+  return bytes.buffer as ArrayBuffer;
 }
 
 async function ensureModelLoaded(modelId: KittenModelId): Promise<void> {
@@ -108,23 +156,25 @@ async function ensureModelLoaded(modelId: KittenModelId): Promise<void> {
         workerSelf.postMessage({ type: 'load_progress', modelId, stage, progress: pct });
       };
 
-      postProgress('Loading phoneme dictionary…', 0.04);
-      const [vocabBuf, voicesBuf, cmuBuf] = await Promise.all([
-        fetchCachedBytes(hfUrl(spec.repoId, spec.vocabFile), 'vocab', () => {}),
-        fetchCachedBytes(hfUrl(spec.repoId, spec.voicesFile), 'voices', (r) =>
-          postProgress('Downloading voice archive…', 0.06 + r * 0.14)
-        ),
-        fetchCachedBytes(hfUrl(spec.repoId, spec.cmuFile), 'pronunciation lexicon', (r) =>
-          postProgress('Downloading English lexicon…', 0.2 + r * 0.12)
-        ),
-      ]);
-
+      postProgress('Loading phoneme table…', 0.04);
+      const vocabBuf = await fetchCachedBytes(spec.repoId, spec.vocabFile, 'vocab', () => {});
       vocab = JSON.parse(new TextDecoder().decode(vocabBuf)) as Record<string, number>;
-      cmu = JSON.parse(new TextDecoder().decode(cmuBuf)) as Record<string, string>;
+
+      postProgress('Downloading voice archive…', 0.08);
+      const voicesBuf = await fetchCachedBytes(spec.repoId, spec.voicesFile, 'voices', (r) =>
+        postProgress('Downloading voice archive…', 0.08 + r * 0.14)
+      );
       voices = await parseVoicesNpz(voicesBuf);
 
-      const modelBuf = await fetchCachedBytes(hfUrl(spec.repoId, spec.modelFile), spec.label, (r) =>
-        postProgress(`Downloading ${spec.label}…`, 0.32 + r * 0.62)
+      postProgress('Downloading pronunciation dictionary…', 0.22);
+      const cmuBuf = await fetchCachedBytes(spec.repoId, spec.cmuFile, 'pronunciation lexicon', (r) =>
+        postProgress('Downloading pronunciation dictionary…', 0.22 + r * 0.12)
+      );
+      cmu = JSON.parse(new TextDecoder().decode(cmuBuf)) as Record<string, string>;
+
+      postProgress(`Downloading ${spec.label}…`, 0.34);
+      const modelBuf = await fetchCachedBytes(spec.repoId, spec.modelFile, spec.label, (r) =>
+        postProgress(`Downloading ${spec.label}…`, 0.34 + r * 0.6)
       );
 
       postProgress(`Initializing ${spec.label}…`, 0.96);
@@ -194,7 +244,6 @@ function trimAndFadeChunk(
     out[i] = v > 1 ? 1 : v < -1 ? -1 : v;
   }
 
-  // Smooth 5ms edge fades
   const fade = Math.min(120, Math.floor(out.length / 8));
   if (fade > 0) {
     for (let i = 0; i < fade; i++) {
@@ -264,7 +313,6 @@ async function synthesizeSpeech(req: {
   return combined;
 }
 
-// Serialize ONNX session execution inside worker (ort-wasm runs one inference at a time)
 let queueTail: Promise<void> = Promise.resolve();
 
 workerSelf.onmessage = (ev: MessageEvent) => {
