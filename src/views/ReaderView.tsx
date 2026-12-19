@@ -54,6 +54,7 @@ import {
   getCachedKittenModels,
   KITTEN_SAMPLE_RATE,
   kittenClient,
+  processSpeechSamples,
   type LoadProgressEvent,
 } from '../lib/kittenClient';
 
@@ -617,6 +618,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [sleepMinutesLeft]);
 
+  // Keep iOS Control Center / Lock Screen MediaSession active for continuous playback
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!isSpeaking && !speakingLoc) {
+      ms.playbackState = 'none';
+      return;
+    }
+    const activeVoiceName =
+      audiobookSettings.engine === 'device'
+        ? 'Device Voice'
+        : resolveVoiceForEngine(audiobookSettings.voiceKey, audiobookSettings.engine).name;
+    try {
+      ms.metadata = new MediaMetadata({
+        title: book.title,
+        artist: `${activeVoiceName} · Open Read`,
+        album: book.author,
+      });
+    } catch {
+      // ignore MediaMetadata errors in unsupported webviews
+    }
+    ms.playbackState = isSpeaking ? 'playing' : 'paused';
+  }, [isSpeaking, speakingLoc, audiobookSettings.engine, audiobookSettings.voiceKey, book.title, book.author]);
+
   // Navigation helpers
   const goToPage = useCallback(
     (nextLocalPage: number) => {
@@ -865,7 +890,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     async (startLoc: { ci: number; pi: number; si: number; pdfPage?: number }) => {
       const runId = ++ttsRunIdRef.current;
       kittenClient.stopPlayback();
-      window.speechSynthesis?.cancel();
+      const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
+      const hadSpeech = Boolean(synth && (synth.speaking || synth.pending || synth.paused));
+      if (hadSpeech) {
+        synth?.cancel();
+      }
       setTtsError(null);
 
       const ab = audiobookRef.current;
@@ -875,6 +904,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       ttsActiveRef.current = true;
       setIsSpeaking(true);
+
+      if (hadSpeech && ab.engine === 'device') {
+        await new Promise((r) => window.setTimeout(r, 40));
+        if (ttsRunIdRef.current !== runId) return;
+      }
 
       let cursor: { ci: number; pi: number; si: number; pdfPage?: number; sentence: SentenceSpan; unitChanged: boolean } | null = null;
       const initialList = await getSentencesForUnit(startLoc.ci, startLoc.pi, startLoc.pdfPage);
@@ -934,10 +968,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           await new Promise<void>((resolve) => {
             const utter = new SpeechSynthesisUtterance(activeCursor.sentence.text);
             utter.rate = curAb.rate;
+            utter.volume = 1;
             const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
             if (v) utter.voice = v;
             utter.onend = () => resolve();
             utter.onerror = () => resolve();
+            if (window.speechSynthesis.paused) {
+              window.speechSynthesis.resume();
+            }
             window.speechSynthesis.speak(utter);
           });
           if (ttsRunIdRef.current !== runId) return;
@@ -998,7 +1036,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             });
           });
 
-          await kittenClient.playSamples(samples, curAb.warmth);
+          try {
+            await kittenClient.playSamples(samples, curAb.warmth);
+          } catch (playErr) {
+            if (ttsRunIdRef.current !== runId) return;
+            setTtsError(
+              playErr instanceof Error
+                ? playErr.message
+                : 'Audio playback was blocked — tap Play again.'
+            );
+            break;
+          }
           if (ttsRunIdRef.current !== runId) return;
 
           const nextCandidate = await resolveAdjacentCursor(activeCursor, 1);
@@ -1039,6 +1087,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (isSpeaking || isSynthesizing) {
       stopAudiobook(false);
       return;
+    }
+    if (audiobookRef.current.engine !== 'device') {
+      kittenClient.unlockAudio();
     }
     if (pausedLocRef.current) {
       const p = pausedLocRef.current;
@@ -1095,30 +1146,59 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     ]
   );
 
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const safeSet = (action: MediaSessionAction, handler: (() => void) | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // unsupported action in this browser
+      }
+    };
+    safeSet('play', () => toggleSpeak());
+    safeSet('pause', () => stopAudiobook(false));
+    safeSet('previoustrack', () => void handleStepSentence(-1));
+    safeSet('nexttrack', () => void handleStepSentence(1));
+    return () => {
+      safeSet('play', null);
+      safeSet('pause', null);
+      safeSet('previoustrack', null);
+      safeSet('nexttrack', null);
+    };
+  }, [toggleSpeak, stopAudiobook, handleStepSentence]);
+
   const handlePreviewVoice = useCallback(
     async (voiceKey: string) => {
+      kittenClient.unlockAudio();
+      stopAudiobook(false);
+
       const ab = audiobookRef.current;
       const modelId = ab.engine === 'device' ? 'kitten-nano' : ab.engine;
       const voice = resolveVoiceForEngine(voiceKey, modelId);
+
+      const nextAb = { ...ab, voiceKey: voice.key };
+      audiobookRef.current = nextAb;
+      onUpdateAudiobookSettings(nextAb);
+
       setPreviewingVoiceKey(voice.key);
       setTtsError(null);
-      kittenClient.unlockAudio();
 
       try {
         const samples = await kittenClient.synthesize({
           modelId,
           text: `Hello, I'm ${voice.name}. Let's turn the next page together.`,
           voiceKey: voice.key,
-          speed: ab.rate,
+          speed: nextAb.rate,
         });
-        await kittenClient.playSamples(samples, ab.warmth);
+        await kittenClient.playSamples(samples, nextAb.warmth);
       } catch (err) {
         setTtsError(err instanceof Error ? err.message : 'Preview failed.');
       } finally {
         setPreviewingVoiceKey((cur) => (cur === voice.key ? null : cur));
       }
     },
-    []
+    [stopAudiobook, onUpdateAudiobookSettings]
   );
 
   const handleExportAudiobookWav = useCallback(async () => {
@@ -1178,7 +1258,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         pos += seg.length;
       }
 
-      const blob = encodeWavBlob(combined, KITTEN_SAMPLE_RATE);
+      const processed = processSpeechSamples(combined, ab.warmth);
+      const blob = encodeWavBlob(processed, KITTEN_SAMPLE_RATE);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'audiobook';

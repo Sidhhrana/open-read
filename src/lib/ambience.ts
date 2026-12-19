@@ -31,6 +31,16 @@ class AmbienceEngine {
   };
 
   private ensureContext(): AudioContext {
+    if (typeof navigator !== 'undefined') {
+      const nav = navigator as unknown as { audioSession?: { type: string } };
+      if (nav.audioSession) {
+        try {
+          nav.audioSession.type = 'playback';
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();

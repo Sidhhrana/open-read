@@ -1021,10 +1021,7 @@ export const ReaderAudioSheet: React.FC<AudioDeckSheetProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => {
-                        updateAb({ voiceKey: v.key });
-                        onPreviewVoice(v.key);
-                      }}
+                      onClick={() => onPreviewVoice(v.key)}
                       aria-label={`Preview ${v.name}`}
                       className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer glass-press ${
                         isPreviewing

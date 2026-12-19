@@ -129,6 +129,126 @@ export function encodeWavBlob(samples: Float32Array, sampleRate = KITTEN_SAMPLE_
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
+interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+function makeShelfCoeffs(
+  type: 'lowshelf' | 'highshelf',
+  freqHz: number,
+  gainDb: number,
+  sampleRate = KITTEN_SAMPLE_RATE
+): BiquadCoeffs {
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = (2 * Math.PI * freqHz) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = (sinW0 / 2) * Math.SQRT2;
+  const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+
+  let b0: number;
+  let b1: number;
+  let b2: number;
+  let a0: number;
+  let a1: number;
+  let a2: number;
+
+  if (type === 'lowshelf') {
+    b0 = A * (A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+    b2 = A * (A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = -2 * (A - 1 + (A + 1) * cosW0);
+    a2 = A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha;
+  } else {
+    b0 = A * (A + 1 + (A - 1) * cosW0 + twoSqrtAAlpha);
+    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+    b2 = A * (A + 1 + (A - 1) * cosW0 - twoSqrtAAlpha);
+    a0 = A + 1 - (A - 1) * cosW0 + twoSqrtAAlpha;
+    a1 = 2 * (A - 1 - (A + 1) * cosW0);
+    a2 = A + 1 - (A - 1) * cosW0 - twoSqrtAAlpha;
+  }
+
+  return {
+    b0: b0 / a0,
+    b1: b1 / a0,
+    b2: b2 / a0,
+    a1: a1 / a0,
+    a2: a2 / a0,
+  };
+}
+
+/**
+ * Applies optional warmth EQ and gentle loudness normalization so speech stays crisp and audible.
+ */
+export function processSpeechSamples(
+  samples: Float32Array,
+  warmth: TtsWarmth = 'natural'
+): Float32Array {
+  const n = samples.length;
+  if (n === 0) return samples;
+
+  const out = new Float32Array(n);
+  if (warmth === 'deep' || warmth === 'bright') {
+    const c =
+      warmth === 'deep'
+        ? makeShelfCoeffs('lowshelf', 230, 3.2)
+        : makeShelfCoeffs('highshelf', 3000, 2.8);
+    let z1 = 0;
+    let z2 = 0;
+    for (let i = 0; i < n; i++) {
+      const x = Number.isFinite(samples[i]) ? samples[i] : 0;
+      const y = c.b0 * x + z1;
+      z1 = c.b1 * x - c.a1 * y + z2;
+      z2 = c.b2 * x - c.a2 * y;
+      out[i] = y;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      out[i] = Number.isFinite(samples[i]) ? samples[i] : 0;
+    }
+  }
+
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < n; i++) {
+    const v = out[i];
+    const abs = v < 0 ? -v : v;
+    if (abs > peak) peak = abs;
+    sumSq += v * v;
+  }
+  if (peak <= 1e-6) return out;
+
+  const rms = Math.sqrt(sumSq / n);
+  const rmsTargetGain = rms > 1e-4 ? Math.min(1.65, 0.24 / rms) : 1;
+  const maxSafeGain = 0.94 / peak;
+  const gain = Math.min(rmsTargetGain, maxSafeGain);
+  if (Math.abs(gain - 1) > 0.03) {
+    for (let i = 0; i < n; i++) {
+      const scaled = out[i] * gain;
+      out[i] = scaled > 0.98 ? 0.98 : scaled < -0.98 ? -0.98 : scaled;
+    }
+  }
+
+  return out;
+}
+
+function setIosPlaybackAudioSession(): void {
+  if (typeof navigator === 'undefined') return;
+  const nav = navigator as unknown as { audioSession?: { type: string } };
+  if (nav.audioSession) {
+    try {
+      nav.audioSession.type = 'playback';
+    } catch {
+      // ignore unsupported assignment
+    }
+  }
+}
+
 class KittenTtsClient {
   private worker: Worker | null = null;
   private nextId = 1;
@@ -138,8 +258,13 @@ class KittenTtsClient {
   >();
   private progressListeners = new Set<(ev: LoadProgressEvent) => void>();
   private audioCtx: AudioContext | null = null;
+  private audioEl: HTMLAudioElement | null = null;
+  private audioElUnlocked = false;
+  private silentUnlockUrl: string | null = null;
+  private activeBlobUrl: string | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private activePlayResolve: (() => void) | null = null;
+  private playToken = 0;
   private synthCache = new Map<string, Promise<Float32Array>>();
 
   private getWorker(): Worker {
@@ -176,13 +301,69 @@ class KittenTtsClient {
     return this.worker;
   }
 
+  private ensureAudioElement(): HTMLAudioElement | null {
+    if (typeof Audio === 'undefined') return null;
+    if (!this.audioEl) {
+      const el = new Audio();
+      el.preload = 'auto';
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      el.setAttribute('data-openread-audio', 'true');
+      el.style.display = 'none';
+      el.muted = false;
+      el.volume = 1;
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.appendChild(el);
+      }
+      this.audioEl = el;
+    }
+    return this.audioEl;
+  }
+
+  private revokeActiveBlobUrl(): void {
+    if (this.activeBlobUrl) {
+      URL.revokeObjectURL(this.activeBlobUrl);
+      this.activeBlobUrl = null;
+    }
+  }
+
   onLoadProgress(cb: (ev: LoadProgressEvent) => void): () => void {
     this.progressListeners.add(cb);
     return () => this.progressListeners.delete(cb);
   }
 
+  /**
+   * Unlocks media playback synchronously inside a user tap/click so audio continues
+   * across long async model downloads and plays through iOS Silent Mode via MediaPlayback.
+   */
   unlockAudio(): void {
     if (typeof window === 'undefined') return;
+    setIosPlaybackAudioSession();
+
+    const audio = this.ensureAudioElement();
+    if (audio && !this.activePlayResolve) {
+      try {
+        if (!this.silentUnlockUrl) {
+          // 15ms silent valid RIFF WAV to claim playback focus & unlock HTMLAudioElement
+          const silentBlob = encodeWavBlob(new Float32Array(360), KITTEN_SAMPLE_RATE);
+          this.silentUnlockUrl = URL.createObjectURL(silentBlob);
+        }
+        audio.muted = false;
+        audio.volume = 1;
+        audio.src = this.silentUnlockUrl;
+        const p = audio.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            this.audioElUnlocked = true;
+          }).catch(() => {});
+        } else {
+          this.audioElUnlocked = true;
+        }
+      } catch {
+        // Fallback handled below
+      }
+    }
+
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -190,8 +371,18 @@ class KittenTtsClient {
     if (!this.audioCtx) {
       this.audioCtx = new AudioCtx();
     }
-    if (this.audioCtx.state === 'suspended') {
-      this.audioCtx.resume().catch(() => {});
+    try {
+      if (this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => {});
+      }
+      // Play a 1-sample silent buffer synchronously to keep Safari's Web Audio unlocked
+      const buf = this.audioCtx.createBuffer(1, 1, this.audioCtx.sampleRate || 24000);
+      const src = this.audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.audioCtx.destination);
+      src.start(0);
+    } catch {
+      // ignore
     }
   }
 
@@ -245,6 +436,19 @@ class KittenTtsClient {
   }
 
   stopPlayback(): void {
+    this.playToken += 1;
+
+    if (this.audioEl) {
+      try {
+        this.audioEl.onended = null;
+        this.audioEl.onerror = null;
+        this.audioEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+    this.revokeActiveBlobUrl();
+
     if (this.activeSource) {
       try {
         this.activeSource.onended = null;
@@ -255,6 +459,7 @@ class KittenTtsClient {
       }
       this.activeSource = null;
     }
+
     if (this.activePlayResolve) {
       const done = this.activePlayResolve;
       this.activePlayResolve = null;
@@ -262,13 +467,86 @@ class KittenTtsClient {
     }
   }
 
-  playSamples(samples: Float32Array, warmth: TtsWarmth = 'natural'): Promise<void> {
-    this.stopPlayback();
-    if (samples.length === 0) return Promise.resolve();
+  private async playViaAudioElement(samples: Float32Array, token: number): Promise<boolean> {
+    const audio = this.ensureAudioElement();
+    if (!audio) return false;
 
-    this.unlockAudio();
+    const wavBlob = encodeWavBlob(samples, KITTEN_SAMPLE_RATE);
+    const blobUrl = URL.createObjectURL(wavBlob);
+    const prevUrl = this.activeBlobUrl;
+    this.activeBlobUrl = blobUrl;
+
+    return new Promise<boolean>((resolve) => {
+      if (this.playToken !== token) {
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        if (this.activeBlobUrl === blobUrl) this.revokeActiveBlobUrl();
+        resolve(true);
+        return;
+      }
+
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        audio.onended = null;
+        audio.onerror = null;
+        if (this.activePlayResolve === stopDone) {
+          this.activePlayResolve = null;
+        }
+        if (this.activeBlobUrl === blobUrl) {
+          this.revokeActiveBlobUrl();
+        }
+        resolve(ok);
+      };
+
+      const stopDone = () => finish(true);
+      this.activePlayResolve = stopDone;
+
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(false);
+      audio.muted = false;
+      audio.volume = 1;
+      audio.src = blobUrl;
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            this.audioElUnlocked = true;
+          })
+          .catch(() => {
+            if (this.playToken !== token) {
+              finish(true);
+            } else {
+              finish(false);
+            }
+          });
+      }
+    });
+  }
+
+  private async playViaAudioContext(samples: Float32Array, token: number): Promise<void> {
+    if (typeof window === 'undefined' || this.playToken !== token) return;
+    setIosPlaybackAudioSession();
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Audio output is unavailable in this browser');
+    }
+    if (!this.audioCtx) {
+      this.audioCtx = new AudioCtx();
+    }
     const ctx = this.audioCtx;
-    if (!ctx) return Promise.resolve();
+    if (ctx.state !== 'running') {
+      await ctx.resume();
+    }
+    if (ctx.state !== 'running') {
+      throw new Error('Browser blocked audio playback — tap Play again');
+    }
+    if (this.playToken !== token) return;
 
     const buffer = ctx.createBuffer(1, samples.length, KITTEN_SAMPLE_RATE);
     buffer.getChannelData(0).set(samples);
@@ -276,36 +554,13 @@ class KittenTtsClient {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
 
-    if (warmth === 'deep') {
-      source.detune.value = -55;
-    } else if (warmth === 'bright') {
-      source.detune.value = 45;
-    }
-
     const gain = ctx.createGain();
     gain.gain.value = 1.0;
-
-    if (warmth !== 'natural') {
-      const filter = ctx.createBiquadFilter();
-      if (warmth === 'deep') {
-        filter.type = 'lowshelf';
-        filter.frequency.value = 230;
-        filter.gain.value = 2.6;
-      } else {
-        filter.type = 'highshelf';
-        filter.frequency.value = 3100;
-        filter.gain.value = 2.2;
-      }
-      source.connect(filter);
-      filter.connect(gain);
-    } else {
-      source.connect(gain);
-    }
-
+    source.connect(gain);
     gain.connect(ctx.destination);
     this.activeSource = source;
 
-    return new Promise((resolve) => {
+    return new Promise<void>((resolve) => {
       this.activePlayResolve = resolve;
       source.onended = () => {
         if (this.activeSource === source) {
@@ -318,6 +573,22 @@ class KittenTtsClient {
       };
       source.start();
     });
+  }
+
+  async playSamples(samples: Float32Array, warmth: TtsWarmth = 'natural'): Promise<void> {
+    this.stopPlayback();
+    if (samples.length === 0) return;
+
+    const token = this.playToken;
+    const processed = processSpeechSamples(samples, warmth);
+
+    setIosPlaybackAudioSession();
+    // Primary path: HTMLAudioElement plays WAV blobs via MediaPlayback (audibly even on iPhone Silent Mode)
+    const playedWithElement = await this.playViaAudioElement(processed, token);
+    if (playedWithElement || this.playToken !== token) return;
+
+    // Fallback path: Web Audio API (with explicit awaited resume)
+    await this.playViaAudioContext(processed, token);
   }
 }
 
