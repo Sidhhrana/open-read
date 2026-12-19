@@ -1,4 +1,5 @@
 import type { Book, Chapter, XRayData } from '../types';
+import { getPdfJs } from './pdfRenderer';
 
 const COVER_PALETTES: { color: string; accent: string }[] = [
   { color: '#274736', accent: '#D7C28D' }, // Forest Green
@@ -256,18 +257,14 @@ export async function parseEpubFile(file: File): Promise<Book> {
 }
 
 /**
- * Parses a .pdf file into clean reflowable chapters AND renders Page 1 as a crisp cover image.
- * Gracefully handles scanned/graphic PDFs by enabling Original PDF page view.
+ * Parses a .pdf file preserving its exact original pages, layout, spacing, and formatting.
+ * Renders Page 1 as cover art and extracts the native PDF Outline (if present) for TOC jumps.
  */
 export async function parsePdfFile(
   file: File,
   onProgress?: (info: { currentPage: number; totalPages: number; coverPreview?: string }) => void
 ): Promise<{ book: Book; pdfBlob: Blob }> {
-  const pdfjsLib = await import('pdfjs-dist');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
+  const pdfjsLib = await getPdfJs();
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
   const meta = await pdf.getMetadata().catch(() => null);
@@ -301,133 +298,54 @@ export async function parsePdfFile(
 
   onProgress?.({ currentPage: 1, totalPages: pdf.numPages, coverPreview: pdfThumbnail });
 
-  // Attempt to extract PDF Outline (Table of Contents) page numbers
-  const outlineMap = new Map<number, string>();
+  // Extract native PDF Outline (Table of Contents) without altering PDF layout or text
+  const chapters: Chapter[] = [];
   try {
     const outline = await pdf.getOutline();
-    if (Array.isArray(outline)) {
-      for (const entry of outline.slice(0, 80)) {
-        if (!entry?.title) continue;
-        let dest = entry.dest;
-        if (typeof dest === 'string') {
-          dest = await pdf.getDestination(dest).catch(() => null);
-        }
-        if (Array.isArray(dest) && dest[0]) {
-          const pageIdx = await pdf.getPageIndex(dest[0]).catch(() => -1);
-          if (pageIdx >= 0 && !outlineMap.has(pageIdx + 1)) {
-            outlineMap.set(pageIdx + 1, entry.title.trim());
+    const walkOutline = async (
+      items: NonNullable<typeof outline>,
+      depth: number
+    ): Promise<void> => {
+      for (const entry of items) {
+        if (chapters.length >= 120) return;
+        if (entry?.title) {
+          let dest = entry.dest;
+          if (typeof dest === 'string') {
+            dest = await pdf.getDestination(dest).catch(() => null);
           }
+          let pageNum = 1;
+          if (Array.isArray(dest) && dest[0]) {
+            const pageIdx = await pdf.getPageIndex(dest[0]).catch(() => -1);
+            if (pageIdx >= 0) pageNum = pageIdx + 1;
+          }
+          const prefix = depth > 0 ? '  '.repeat(Math.min(2, depth)) : '';
+          const cleanTitle = `${prefix}${entry.title.trim()}`;
+          chapters.push({
+            id: `pdf-toc-${chapters.length + 1}`,
+            title: cleanTitle,
+            displayHeading: entry.title.trim(),
+            paragraphs: [],
+            pdfPageStart: pageNum,
+          });
+        }
+        if (Array.isArray(entry?.items) && entry.items.length > 0 && chapters.length < 120) {
+          await walkOutline(entry.items, depth + 1);
         }
       }
+    };
+    if (Array.isArray(outline) && outline.length > 0) {
+      await walkOutline(outline, 0);
     }
   } catch {
     // Optional outline
   }
 
-  const pagesPerSection = 10;
-  const chapters: Chapter[] = [];
-  let currentParas: string[] = [];
-  let sectionStart = 1;
-  let sectionTitle = '';
-  let extractedChars = 0;
-
-  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-    if (pageNum === 1 || pageNum % 4 === 0 || pageNum === pdf.numPages) {
-      onProgress?.({ currentPage: pageNum, totalPages: pdf.numPages, coverPreview: pdfThumbnail });
-    }
-
-    const outlineTitle = outlineMap.get(pageNum);
-    if (outlineTitle && currentParas.length > 0 && pageNum > sectionStart) {
-      const label =
-        sectionTitle ||
-        (sectionStart === pageNum - 1
-          ? `Page ${sectionStart}`
-          : `Pages ${sectionStart}–${pageNum - 1}`);
-      chapters.push({
-        id: `pdf-${chapters.length + 1}`,
-        title: label,
-        displayHeading: label,
-        paragraphs: currentParas,
-        pdfPageStart: sectionStart,
-      });
-      currentParas = [];
-      sectionStart = pageNum;
-      sectionTitle = outlineTitle;
-    } else if (outlineTitle && !sectionTitle) {
-      sectionTitle = outlineTitle;
-    }
-
-    const page = await pdf.getPage(pageNum);
-    const content = await page.getTextContent();
-    let lastY: number | null = null;
-    let lineBuf = '';
-    const pageLines: string[] = [];
-
-    for (const item of content.items) {
-      if (!('str' in item)) continue;
-      const y = Array.isArray(item.transform) ? item.transform[5] : 0;
-      if (lastY !== null && Math.abs(y - lastY) > 6) {
-        if (lineBuf.trim()) pageLines.push(lineBuf.trim());
-        lineBuf = item.str;
-      } else {
-        lineBuf +=
-          (lineBuf && !lineBuf.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '') +
-          item.str;
-      }
-      lastY = y;
-    }
-    if (lineBuf.trim()) pageLines.push(lineBuf.trim());
-
-    let para = '';
-    for (const line of pageLines) {
-      if (!para) {
-        para = line;
-      } else if (para.endsWith('-') && /^[a-z]/.test(line)) {
-        para = para.slice(0, -1) + line;
-      } else if (para.length > 160 && /[.!?]["”’']?$/.test(para)) {
-        currentParas.push(para);
-        extractedChars += para.length;
-        para = line;
-      } else {
-        para += ' ' + line;
-      }
-    }
-    if (para.trim()) {
-      currentParas.push(para.trim());
-      extractedChars += para.trim().length;
-    }
-
-    if (pageNum - sectionStart + 1 >= pagesPerSection || pageNum === pdf.numPages) {
-      if (currentParas.length > 0) {
-        const label =
-          sectionTitle ||
-          (sectionStart === pageNum
-            ? `Page ${sectionStart}`
-            : `Pages ${sectionStart}–${pageNum}`);
-        chapters.push({
-          id: `pdf-${chapters.length + 1}`,
-          title: label,
-          displayHeading: label,
-          paragraphs: currentParas,
-          pdfPageStart: sectionStart,
-        });
-      }
-      currentParas = [];
-      sectionStart = pageNum + 1;
-      sectionTitle = '';
-    }
-  }
-
-  const isScannedPdf = chapters.length === 0 || extractedChars < 80;
-  if (isScannedPdf) {
-    chapters.length = 0;
+  if (chapters.length === 0) {
     chapters.push({
-      id: 'pdf-original',
-      title: 'Original PDF Pages',
+      id: 'pdf-doc',
+      title,
       displayHeading: title,
-      paragraphs: [
-        `This ${pdf.numPages}-page PDF uses embedded scans or layout graphics. Switch between Original PDF view and Reflowable text anytime from the top bar.`,
-      ],
+      paragraphs: [],
       pdfPageStart: 1,
     });
   }
@@ -445,8 +363,9 @@ export async function parsePdfFile(
     sourceType: 'pdf',
     pdfTotalPages: pdf.numPages,
     currentPdfPage: 1,
-    preferOriginalPdf: isScannedPdf,
-    totalWords: countWordsInChapters(chapters),
+    preferOriginalPdf: true,
+    pdfLayoutMode: 'scroll',
+    totalWords: 0,
     chapters,
     addedAt: now,
     lastOpenedAt: now,
@@ -539,16 +458,22 @@ export function analyzeBookXRay(book: Book, currentChapterIndex: number, wpm = 2
   const recapStart = Math.max(0, currentChapterIndex - 4);
   const recapItems = book.chapters
     .slice(recapStart, currentChapterIndex + 1)
+    .filter((ch) => ch.paragraphs.length > 0)
     .map((ch) => ({
       chapterTitle: ch.title,
       opening: (ch.paragraphs[0] || '').slice(0, 165) + ((ch.paragraphs[0]?.length || 0) > 165 ? '…' : ''),
     }));
 
+  const estimatedMinutes =
+    book.sourceType === 'pdf' && book.totalWords === 0
+      ? Math.max(1, Math.round((book.pdfTotalPages || 1) * 1.8))
+      : Math.max(1, Math.round(book.totalWords / Math.max(120, wpm)));
+
   return {
     characters,
     keywords,
-    estimatedMinutes: Math.max(1, Math.round(book.totalWords / Math.max(120, wpm))),
-    avgSentenceLength: Math.max(1, Math.round(totalWords / Math.max(1, totalSentences))),
+    estimatedMinutes,
+    avgSentenceLength: totalWords > 0 ? Math.max(1, Math.round(totalWords / Math.max(1, totalSentences))) : 0,
     recapItems,
   };
 }

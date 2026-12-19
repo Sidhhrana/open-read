@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Article,
   BookOpenText,
   BookmarkSimple,
   CaretLeft,
   CaretRight,
+  Copy,
   Export,
   FilePdf,
   HighlighterCircle,
@@ -26,6 +26,7 @@ import type {
   VocabItem,
 } from '../types';
 import { GlassCircleButton, GlassPill, GlassSheet } from '../components/LiquidGlass';
+import { PdfDocumentViewer } from '../components/PdfDocumentViewer';
 import {
   ReaderAppearanceSheet,
   ReaderAudioSheet,
@@ -36,12 +37,13 @@ import { renderFormattedParagraph } from '../lib/bionic';
 import { lookupWord, type WordLookupResult } from '../lib/dictionary';
 import { ambience } from '../lib/ambience';
 import { getPdfBlob } from '../lib/db';
-import { loadPdfFromBlob, renderPdfPage } from '../lib/pdfRenderer';
+import { extractCleanPdfPageText, loadPdfFromBlob } from '../lib/pdfRenderer';
 
 interface ReaderViewProps {
   book: Book;
   initialChapterIndex?: number;
   initialParagraphIndex?: number;
+  initialPdfPage?: number;
   readerSettings: ReaderSettings;
   wpm: number;
   highlights: Highlight[];
@@ -53,7 +55,7 @@ interface ReaderViewProps {
     paragraphIndex: number,
     progress: number,
     finished?: boolean,
-    extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean }
+    extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean; pdfLayoutMode?: 'scroll' | 'page' }
   ) => void;
   onUpdateReaderSettings: (next: ReaderSettings) => void;
   onAddHighlight: (h: Highlight) => Promise<void>;
@@ -93,6 +95,7 @@ const HIGHLIGHT_DOTS: { color: HighlightColor; hex: string }[] = [
 interface SelectionDraft {
   chapterIndex: number;
   paragraphIndex: number;
+  pdfPage?: number;
   startOffset: number;
   endOffset: number;
   text: string;
@@ -115,6 +118,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   book,
   initialChapterIndex,
   initialParagraphIndex,
+  initialPdfPage,
   readerSettings,
   wpm,
   highlights,
@@ -131,6 +135,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onOpenSpeedReader,
   onAddReadingSeconds,
 }) => {
+  const isPdfBook = book.sourceType === 'pdf';
   const [chapterIndex, setChapterIndex] = useState(
     Math.min(book.chapters.length - 1, initialChapterIndex ?? book.currentChapterIndex ?? 0)
   );
@@ -140,12 +145,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     initialParagraphIndex ?? book.currentParagraphIndex ?? 0
   );
 
-  // Original PDF rendering state
+  // Native PDF viewer state (PDFs always display natively without reflow)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const [pdfOriginalMode, setPdfOriginalMode] = useState(Boolean(book.preferOriginalPdf));
-  const [pdfPage, setPdfPage] = useState(Math.max(1, book.currentPdfPage || 1));
-  const [pdfZoom, setPdfZoom] = useState<1 | 1.4>(1);
-  const [pdfRendering, setPdfRendering] = useState(false);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
+  const pdfOriginalMode = isPdfBook;
+  const startingPdfPage = Math.max(1, initialPdfPage ?? book.currentPdfPage ?? 1);
+  const [pdfPage, setPdfPage] = useState(startingPdfPage);
+  const [pdfLayoutMode, setPdfLayoutMode] = useState<'scroll' | 'page'>(
+    book.pdfLayoutMode || 'scroll'
+  );
+  const [pdfZoom, setPdfZoom] = useState<number>(1);
+  const jumpSeqRef = useRef(1);
+  const [pdfJumpRequest, setPdfJumpRequest] = useState<{ page: number; seq: number } | null>({
+    page: startingPdfPage,
+    seq: 1,
+  });
+
+  const jumpToPdfPage = useCallback(
+    (target: number) => {
+      const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
+      const safe = Math.max(1, Math.min(maxPdf, target));
+      hasInteractedRef.current = true;
+      setPdfPage(safe);
+      jumpSeqRef.current += 1;
+      setPdfJumpRequest({ page: safe, seq: jumpSeqRef.current });
+    },
+    [pdfDoc, book.pdfTotalPages]
+  );
 
   // Chrome & Modals
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -185,7 +211,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const columnsRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
@@ -202,36 +227,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   // Load raw PDF blob if this is an imported PDF
   useEffect(() => {
     let active = true;
-    if (book.sourceType !== 'pdf') return;
+    if (!isPdfBook) return;
+    setPdfDoc(null);
+    setPdfLoadError(null);
     getPdfBlob(book.id)
       .then((blob) => {
-        if (!blob || !active) return null;
+        if (!active) return null;
+        if (!blob) {
+          setPdfLoadError('This PDF file is not cached in local browser storage. Re-import the PDF to view it.');
+          return null;
+        }
         return loadPdfFromBlob(blob);
       })
       .then((doc) => {
-        if (doc && active) setPdfDoc(doc);
+        if (doc && active) {
+          setPdfDoc(doc);
+          jumpSeqRef.current += 1;
+          setPdfJumpRequest({
+            page: Math.max(1, Math.min(doc.numPages, initialPdfPage ?? book.currentPdfPage ?? 1)),
+            seq: jumpSeqRef.current,
+          });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setPdfLoadError('Could not open this PDF document.');
+      });
     return () => {
       active = false;
     };
-  }, [book.id, book.sourceType]);
-
-  // Render current PDF page in Original PDF Mode
-  useEffect(() => {
-    if (!pdfOriginalMode || !pdfDoc || !pdfCanvasRef.current) return;
-    let cancelled = false;
-    setPdfRendering(true);
-    const targetW = Math.min(640, Math.max(260, viewportWidth - 20)) * pdfZoom;
-    renderPdfPage(pdfDoc, pdfPage, pdfCanvasRef.current, targetW)
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setPdfRendering(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [pdfOriginalMode, pdfDoc, pdfPage, viewportWidth, pdfZoom]);
+  }, [book.id, isPdfBook]);
 
   const chapterWordCounts = useMemo(
     () =>
@@ -411,9 +435,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const total = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
       const prog = Math.min(1, pdfPage / total);
       const isFinished = total > 1 && hasInteractedRef.current && pdfPage >= total;
-      onUpdateBookProgress(book.id, chapterIndex, 0, prog, isFinished || book.finished, {
+      onUpdateBookProgress(book.id, 0, 0, prog, isFinished || book.finished, {
         currentPdfPage: pdfPage,
         preferOriginalPdf: true,
+        pdfLayoutMode,
       });
       return;
     }
@@ -438,6 +463,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     book.finished,
     book.chapters.length,
     pdfPage,
+    pdfLayoutMode,
     chapterIndex,
     jumpTarget,
     estimateCurrentParagraph,
@@ -572,20 +598,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (showAppearance || showToc || showSearch || showAudio || showQuickNote || noteComposerFor) {
         return;
       }
-      if (e.key === 'ArrowRight' || e.key === ' ') {
+      if (e.key === 'ArrowRight' || (e.key === ' ' && (!pdfOriginalMode || pdfLayoutMode === 'page'))) {
         e.preventDefault();
         if (pdfOriginalMode) {
-          hasInteractedRef.current = true;
-          const maxPdf = Math.max(1, pdfDoc?.numPages || book.pdfTotalPages || 1);
-          setPdfPage((p) => Math.min(maxPdf, p + 1));
+          jumpToPdfPage(pdfPage + 1);
         } else {
           goToPage(localPage + 1);
         }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         if (pdfOriginalMode) {
-          hasInteractedRef.current = true;
-          setPdfPage((p) => Math.max(1, p - 1));
+          jumpToPdfPage(pdfPage - 1);
         } else {
           goToPage(localPage - 1);
         }
@@ -602,8 +625,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     onClose,
     flushProgress,
     pdfOriginalMode,
-    pdfDoc,
-    book.pdfTotalPages,
+    pdfLayoutMode,
+    pdfPage,
+    jumpToPdfPage,
     showAppearance,
     showToc,
     showSearch,
@@ -612,7 +636,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     noteComposerFor,
   ]);
 
-  // Text selection detection for highlighting & dictionary
+  // Text selection detection for highlighting, copy & dictionary (works for both PDF TextLayer & EPUB/TXT)
   const inspectSelection = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return;
@@ -620,6 +644,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (text.length < 2) return;
 
     const range = sel.getRangeAt(0);
+    if (pdfOriginalMode) {
+      let pdfNode: Node | null = range.startContainer;
+      while (pdfNode && !(pdfNode instanceof HTMLElement && pdfNode.dataset.pdfPage !== undefined)) {
+        pdfNode = pdfNode.parentNode;
+      }
+      if (!pdfNode || !(pdfNode instanceof HTMLElement)) return;
+      const selectedPdfPage = Number(pdfNode.dataset.pdfPage) || pdfPage;
+      setSelectionDraft({
+        chapterIndex: 0,
+        paragraphIndex: 0,
+        pdfPage: selectedPdfPage,
+        startOffset: 0,
+        endOffset: text.length,
+        text,
+      });
+      return;
+    }
+
     let node: Node | null = range.startContainer;
     while (node && !(node instanceof HTMLElement && node.dataset.paraIndex !== undefined)) {
       node = node.parentNode;
@@ -639,7 +681,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         text: chapter.paragraphs[paraIndex]?.slice(startOffset, endOffset) || text,
       });
     }
-  }, [chapterIndex, chapter]);
+  }, [pdfOriginalMode, pdfPage, chapterIndex, chapter]);
 
   useEffect(() => {
     const handler = () => setTimeout(inspectSelection, 60);
@@ -723,12 +765,59 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [book.chapters, chapterIndex, speechRate, voices, selectedVoiceUri]
   );
 
+  const speakPdfPage = useCallback(
+    async (targetPage: number) => {
+      if (!('speechSynthesis' in window) || !pdfDoc) return;
+      window.speechSynthesis.cancel();
+      const clamped = Math.max(1, Math.min(pdfDoc.numPages, targetPage));
+      ttsActiveRef.current = true;
+      setIsSpeaking(true);
+      jumpToPdfPage(clamped);
+
+      try {
+        const page = await pdfDoc.getPage(clamped);
+        if (!ttsActiveRef.current) return;
+        const pageText = await extractCleanPdfPageText(page);
+        if (!ttsActiveRef.current) return;
+        if (!pageText) {
+          if (clamped < pdfDoc.numPages) {
+            speakPdfPage(clamped + 1);
+          } else {
+            ttsActiveRef.current = false;
+            setIsSpeaking(false);
+          }
+          return;
+        }
+        const utter = new SpeechSynthesisUtterance(pageText);
+        utter.rate = speechRate;
+        const v = voices.find((vo) => vo.voiceURI === selectedVoiceUri);
+        if (v) utter.voice = v;
+        utter.onend = () => {
+          if (!ttsActiveRef.current) return;
+          if (clamped < pdfDoc.numPages) {
+            speakPdfPage(clamped + 1);
+          } else {
+            ttsActiveRef.current = false;
+            setIsSpeaking(false);
+          }
+        };
+        window.speechSynthesis.speak(utter);
+      } catch {
+        ttsActiveRef.current = false;
+        setIsSpeaking(false);
+      }
+    },
+    [pdfDoc, jumpToPdfPage, speechRate, voices, selectedVoiceUri]
+  );
+
   const toggleSpeak = () => {
     if (isSpeaking) {
       window.speechSynthesis?.cancel();
       ttsActiveRef.current = false;
       setIsSpeaking(false);
       setSpeakingParaIndex(null);
+    } else if (pdfOriginalMode) {
+      speakPdfPage(pdfPage);
     } else {
       const startPi = speakingParaIndex ?? estimateCurrentParagraph();
       speakParagraph(chapterIndex, startPi);
@@ -747,7 +836,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       endOffset: selectionDraft.endOffset,
       text: selectionDraft.text,
       color,
-      pageLabel: currentPageLabel,
+      pageLabel: selectionDraft.pdfPage ? `Page ${selectionDraft.pdfPage}` : currentPageLabel,
+      pdfPage: selectionDraft.pdfPage,
       createdAt: Date.now(),
     };
     await onAddHighlight(hl);
@@ -905,7 +995,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       hasInteractedRef.current = true;
       const targetPage = Math.max(1, Math.round(ratio * totalBookPages));
       if (pdfOriginalMode) {
-        setPdfPage(targetPage);
+        jumpToPdfPage(targetPage);
         setScrubRatio(null);
         return;
       }
@@ -939,9 +1029,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   );
 
   const footerSubtext = pdfOriginalMode
-    ? pagesLeftInChapter === 0
-      ? 'Last page of PDF'
-      : `${pagesLeftInChapter} ${pagesLeftInChapter === 1 ? 'page' : 'pages'} left`
+    ? footerStatMode === 'pages'
+      ? pagesLeftInChapter === 0
+        ? 'Last page of PDF'
+        : `${pagesLeftInChapter} ${pagesLeftInChapter === 1 ? 'page' : 'pages'} left`
+      : `~${Math.max(1, Math.round(pagesLeftInChapter * 1.8))} min left in PDF`
     : footerStatMode === 'pages'
       ? pagesLeftInChapter === 0
         ? 'Last page of chapter'
@@ -1051,20 +1143,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </GlassCircleButton>
         </div>
 
-        {/* Center Title or PDF Mode Switch */}
+        {/* Center Title */}
         <div className="flex flex-col items-center min-w-0 px-1">
-          <div className="text-[14.5px] font-semibold tracking-tight truncate max-w-[165px]">
+          <div className="text-[14.5px] font-semibold tracking-tight truncate max-w-[155px]">
             {book.title}
           </div>
-          {pdfDoc && (
-            <button
-              type="button"
-              onClick={() => setPdfOriginalMode((m) => !m)}
-              className="mt-0.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-bold flex items-center gap-1 bg-[var(--accent-teal-soft)] text-[var(--accent-teal)] cursor-pointer"
-            >
-              {pdfOriginalMode ? <Article size={11} weight="bold" /> : <FilePdf size={11} weight="fill" />}
-              {pdfOriginalMode ? 'Switch to Reflow' : 'Original PDF'}
-            </button>
+          {pdfOriginalMode && (
+            <div className="mt-0.5 text-[10.5px] font-semibold opacity-65 flex items-center gap-1">
+              <FilePdf size={11} weight="fill" className="text-[var(--accent-teal)]" />
+              <span>PDF{pdfZoom > 1 ? ` · ${Math.round(pdfZoom * 100)}%` : ''}</span>
+            </div>
           )}
         </div>
 
@@ -1073,25 +1161,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           readerDark={palette.isDark}
           className="px-1 py-0.5 gap-0.5 shrink-0"
         >
-          {pdfOriginalMode ? (
+          <button
+            type="button"
+            onClick={() => setShowSearch(true)}
+            aria-label={pdfOriginalMode ? 'Search inside PDF' : 'Search inside book'}
+            className="w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer"
+          >
+            <MagnifyingGlass size={18} weight="regular" />
+          </button>
+          {pdfOriginalMode && (
             <button
               type="button"
-              onClick={() => setPdfZoom((z) => (z === 1 ? 1.4 : 1))}
+              onClick={() =>
+                setPdfZoom((z) => (z < 1.2 ? 1.35 : z < 1.6 ? 1.75 : 1))
+              }
               aria-label="Zoom PDF page"
               className={`w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer ${
                 pdfZoom > 1 ? 'text-[var(--accent-teal)]' : ''
               }`}
             >
               <MagnifyingGlassPlus size={18} weight={pdfZoom > 1 ? 'fill' : 'regular'} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setShowSearch(true)}
-              aria-label="Search inside book"
-              className="w-9 h-9 rounded-full flex items-center justify-center glass-press cursor-pointer"
-            >
-              <MagnifyingGlass size={18} weight="regular" />
             </button>
           )}
           <button
@@ -1112,32 +1201,46 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       {/* Main Book Reading Canvas */}
       <main
         ref={viewportRef}
-        onClick={handleViewportClick}
-        onTouchStart={onTouchStart}
-        onTouchMove={onTouchMove}
-        onTouchEnd={onTouchEnd}
-        className="flex-1 min-h-0 max-w-[680px] w-full mx-auto relative overflow-hidden"
+        onClick={pdfOriginalMode ? undefined : handleViewportClick}
+        onTouchStart={pdfOriginalMode ? undefined : onTouchStart}
+        onTouchMove={pdfOriginalMode ? undefined : onTouchMove}
+        onTouchEnd={pdfOriginalMode ? undefined : onTouchEnd}
+        className={`flex-1 min-h-0 w-full mx-auto relative overflow-hidden ${
+          pdfOriginalMode ? 'max-w-[960px]' : 'max-w-[680px]'
+        }`}
       >
         {pdfOriginalMode ? (
-          <div className="h-full w-full overflow-auto no-scrollbar flex items-center justify-center p-2.5">
-            {pdfDoc ? (
-              <div
-                className="relative rounded-xl overflow-hidden shadow-[0_12px_34px_rgba(0,0,0,0.18)] border border-black/10 transition-transform duration-150"
-                style={{
-                  transform: dragDeltaX ? `translate3d(${dragDeltaX * 0.6}px, 0, 0)` : undefined,
-                }}
-              >
-                <canvas ref={pdfCanvasRef} className="block bg-white" />
-                {pdfRendering && (
-                  <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/55 text-white text-[10px] font-semibold">
-                    Rendering…
-                  </div>
-                )}
+          pdfDoc ? (
+            <PdfDocumentViewer
+              pdfDoc={pdfDoc}
+              currentPage={pdfPage}
+              layoutMode={pdfLayoutMode}
+              zoom={pdfZoom}
+              jumpRequest={pdfJumpRequest}
+              onPageChange={(p) => {
+                hasInteractedRef.current = true;
+                setPdfPage(p);
+              }}
+              onToggleChrome={() => {
+                if (selectionDraft) {
+                  setSelectionDraft(null);
+                  return;
+                }
+                setChromeVisible((v) => !v);
+              }}
+            />
+          ) : pdfLoadError ? (
+            <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center gap-3">
+              <FilePdf size={34} weight="duotone" className="text-[var(--accent-teal)]" />
+              <div className="text-[14.5px] font-medium max-w-[280px] opacity-80">
+                {pdfLoadError}
               </div>
-            ) : (
-              <div className="text-[14px] text-[var(--text-secondary)]">Loading PDF pages…</div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="h-full w-full flex items-center justify-center text-[14px] text-[var(--text-secondary)]">
+              Opening PDF…
+            </div>
+          )
         ) : readerSettings.mode === 'paginated' ? (
           <div
             ref={columnsRef}
@@ -1192,7 +1295,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       </main>
 
       {/* Selection Floating Highlight & Dictionary Pill */}
-      {selectionDraft && !pdfOriginalMode && (
+      {selectionDraft && (
         <div className="fixed inset-x-0 bottom-[132px] z-30 flex justify-center px-4 pointer-events-none">
           <div className="pointer-events-auto liquid-glass-strong rounded-full px-3 py-2 flex items-center gap-2 shadow-2xl">
             {HIGHLIGHT_DOTS.map((d) => (
@@ -1222,6 +1325,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <BookOpenText size={15} />
               Define
             </button>
+            {pdfOriginalMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(selectionDraft.text).catch(() => {});
+                  window.getSelection()?.removeAllRanges();
+                  setSelectionDraft(null);
+                }}
+                aria-label="Copy selection"
+                className="p-1.5 rounded-full text-[var(--text-primary)] cursor-pointer"
+              >
+                <Copy size={16} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1408,6 +1525,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         onOpenSpeedReader={() =>
           onOpenSpeedReader(book, chapterIndex, estimateCurrentParagraph())
         }
+        isPdf={pdfOriginalMode}
+        pdfLayoutMode={pdfLayoutMode}
+        pdfZoom={pdfZoom}
+        onChangePdfLayout={(mode) => setPdfLayoutMode(mode)}
+        onChangePdfZoom={(z) => setPdfZoom(z)}
       />
 
       <ReaderTocXRaySheet
@@ -1415,24 +1537,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         onClose={() => setShowToc(false)}
         book={book}
         currentChapterIndex={chapterIndex}
+        currentPdfPage={pdfOriginalMode ? pdfPage : undefined}
         bookmarks={bookBookmarks}
         highlights={bookHighlights}
         wpm={wpm}
         onJumpTo={(ci, pi = 0, targetPdfPage) => {
           hasInteractedRef.current = true;
-          if (targetPdfPage) {
-            setPdfOriginalMode(true);
-            setPdfPage(targetPdfPage);
+          if (pdfOriginalMode) {
+            const targetChapter = book.chapters[ci];
+            jumpToPdfPage(targetPdfPage || targetChapter?.pdfPageStart || 1);
             return;
           }
-          const targetChapter = book.chapters[ci];
-          if (pdfOriginalMode && targetChapter?.pdfPageStart) {
-            setPdfPage(targetChapter.pdfPageStart);
-          } else {
-            setPdfOriginalMode(false);
-            setChapterIndex(ci);
-            setJumpTarget(pi);
-          }
+          setChapterIndex(ci);
+          setJumpTarget(pi);
         }}
         onDeleteBookmark={onDeleteBookmark}
       />
@@ -1447,19 +1564,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         sleepMinutesLeft={sleepMinutesLeft}
         onToggleSpeak={toggleSpeak}
         onStepSpeak={(dir) => {
+          if (pdfOriginalMode) {
+            speakPdfPage(pdfPage + dir);
+            return;
+          }
           const base = speakingParaIndex ?? estimateCurrentParagraph();
           speakParagraph(chapterIndex, Math.max(0, base + dir));
         }}
         onChangeRate={(r) => {
           setSpeechRate(r);
-          if (isSpeaking && speakingParaIndex !== null) {
-            speakParagraph(chapterIndex, speakingParaIndex);
+          if (isSpeaking) {
+            if (pdfOriginalMode) {
+              speakPdfPage(pdfPage);
+            } else if (speakingParaIndex !== null) {
+              speakParagraph(chapterIndex, speakingParaIndex);
+            }
           }
         }}
         onChangeVoice={(uri) => {
           setSelectedVoiceUri(uri);
-          if (isSpeaking && speakingParaIndex !== null) {
-            speakParagraph(chapterIndex, speakingParaIndex);
+          if (isSpeaking) {
+            if (pdfOriginalMode) {
+              speakPdfPage(pdfPage);
+            } else if (speakingParaIndex !== null) {
+              speakParagraph(chapterIndex, speakingParaIndex);
+            }
           }
         }}
         onSetSleepTimer={setSleepMinutesLeft}
@@ -1469,9 +1598,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         open={showSearch}
         onClose={() => setShowSearch(false)}
         book={book}
-        onJumpTo={(ci, pi) => {
+        pdfDoc={pdfDoc}
+        onJumpTo={(ci, pi, targetPdfPage) => {
           hasInteractedRef.current = true;
-          setPdfOriginalMode(false);
+          if (pdfOriginalMode) {
+            jumpToPdfPage(targetPdfPage || 1);
+            return;
+          }
           setChapterIndex(ci);
           setJumpTarget(pi);
         }}
@@ -1546,7 +1679,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               await onAddHighlight({
                 id: `hl-${Date.now()}`,
                 bookId: book.id,
-                chapterIndex,
+                chapterIndex: pdfOriginalMode ? 0 : chapterIndex,
                 paragraphIndex: pi,
                 startOffset: 0,
                 endOffset: excerpt.length,
@@ -1554,6 +1687,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 note: quickNoteText.trim() || undefined,
                 color: 'yellow',
                 pageLabel: currentPageLabel,
+                pdfPage: pdfOriginalMode ? pdfPage : undefined,
                 createdAt: Date.now(),
               });
               setQuickNoteText('');

@@ -1,6 +1,6 @@
 # Open Read
 
-> **An iPhone-first, installable Liquid Glass PWA for reading PDFs, EPUBs, and books — with dual-mode PDF rendering, persistent reading progress, highlights, Bionic Reading, RSVP speed reading, offline Book X-Ray, and procedural ambient soundscapes.**
+> **An iPhone-first, installable Liquid Glass PWA for reading PDFs, EPUBs, and books — with faithful native PDF page rendering, persistent reading progress, highlights, Bionic Reading, RSVP speed reading, offline Book X-Ray, and procedural ambient soundscapes.**
 
 **Live App (Install on iPhone Safari):** https://open-read.sidhhrana.workers.dev
 
@@ -15,9 +15,7 @@
 ### 📄 Aesthetic PDF & Book Import Studio
 - **One-Tap iPhone Files Import**: Load `.pdf`, `.epub`, `.txt`, and `.md` files directly from iCloud Drive, On My iPhone, or Downloads (with multi-file batch import & drag-and-drop).
 - **Live Page 1 Cover Rendering**: Automatically renders the first page of uploaded PDFs as crisp cover art and lets you customize Title, Author, and cover style (**Page 1 Art** vs **Classic Cloth Editions**).
-- **Dual-Mode PDF Reader**:
-  - **Original PDF Mode**: Retina-sharp `<canvas>` rendering with `1x`/`1.4x` zoom, horizontal swipe/tap page turns, page scrubber, page bookmarks, and quick page notes—works seamlessly even for scanned or diagram-heavy PDFs.
-  - **Reflow Mode**: Extracts chapters/outlines into clean book typography with serif/sans/dyslexia-friendly fonts, multi-color highlighting, and text selection tools.
+- **Native Original PDF Viewer**: Displays uploaded PDFs faithfully as meant to be read—preserving exact layout, spacing, typography, columns, tables, and graphics with zero reflow distortion. Includes Retina `<canvas>` rendering with `TextLayer` text selection, continuous vertical scroll or optional single-page view, zoom (`100%–200%`), PDF outline navigation, in-PDF full-text search, clickable links, page bookmarks, and quick page notes.
 
 ### 🧠 Power Reading Studio
 - **Bulletproof Progress Sync**: Saves exact PDF page (`p. X/Y`), reflow chapter/paragraph, percentage, bookmarks, highlights, and reading time continuously to IndexedDB (`idb`).

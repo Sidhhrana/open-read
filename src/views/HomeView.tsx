@@ -101,7 +101,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     60
   );
 
-  const leadBook = continueReading[0] || books[0];
+  const leadBook =
+    continueReading.find((b) => b.sourceType !== 'pdf') ||
+    books.find((b) => b.sourceType !== 'pdf') ||
+    continueReading[0] ||
+    books[0];
 
   return (
     <div className="min-h-full pb-[118px] pt-safe">
@@ -325,7 +329,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             {continueReading.map((book) => {
               const pct = Math.round(book.progress * 100);
               const subLabel =
-                book.sourceType === 'pdf' && book.pdfTotalPages && book.preferOriginalPdf
+                book.sourceType === 'pdf' && book.pdfTotalPages
                   ? `p. ${book.currentPdfPage || 1}/${book.pdfTotalPages}`
                   : `${pct}%`;
               return (

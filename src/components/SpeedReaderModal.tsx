@@ -7,6 +7,8 @@ import {
   X,
 } from '@phosphor-icons/react';
 import type { Book } from '../types';
+import { getPdfBlob } from '../lib/db';
+import { extractCleanPdfPageText, loadPdfFromBlob } from '../lib/pdfRenderer';
 import { GlassCircleButton } from './LiquidGlass';
 
 interface SpeedReaderModalProps {
@@ -28,7 +30,9 @@ export const SpeedReaderModal: React.FC<SpeedReaderModalProps> = ({
   const [playing, setPlaying] = useState(false);
   const [wordIndex, setWordIndex] = useState(0);
 
-  const words = useMemo(() => {
+  const [pdfWords, setPdfWords] = useState<string[]>([]);
+
+  const chapterWords = useMemo(() => {
     if (!book) return [];
     const list: string[] = [];
     for (let ci = startChapterIndex; ci < book.chapters.length; ci++) {
@@ -42,6 +46,34 @@ export const SpeedReaderModal: React.FC<SpeedReaderModalProps> = ({
     }
     return list;
   }, [book, startChapterIndex, startParagraphIndex]);
+
+  useEffect(() => {
+    if (!open || !book || book.sourceType !== 'pdf' || chapterWords.length > 0) {
+      setPdfWords([]);
+      return;
+    }
+    let cancelled = false;
+    getPdfBlob(book.id)
+      .then((blob) => (blob && !cancelled ? loadPdfFromBlob(blob) : null))
+      .then(async (doc) => {
+        if (!doc || cancelled) return;
+        const collected: string[] = [];
+        const startPage = Math.max(1, book.currentPdfPage || 1);
+        for (let p = startPage; p <= doc.numPages && collected.length < 6000; p++) {
+          if (cancelled) return;
+          const page = await doc.getPage(p);
+          const text = await extractCleanPdfPageText(page);
+          collected.push(...text.split(/\s+/).filter(Boolean));
+        }
+        if (!cancelled) setPdfWords(collected);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, book, chapterWords.length]);
+
+  const words = chapterWords.length > 0 ? chapterWords : pdfWords;
 
   useEffect(() => {
     if (open) {

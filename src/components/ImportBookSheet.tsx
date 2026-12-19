@@ -173,11 +173,11 @@ export const ImportBookSheet: React.FC<ImportBookSheetProps> = ({
                 className="w-full px-3 py-1.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[13px] outline-none focus:border-[var(--accent-teal)]"
               />
               <div className="text-[11.5px] text-[var(--text-tertiary)]">
-                {draftResult.book.sourceType === 'pdf' && draftResult.book.pdfTotalPages
-                  ? `${draftResult.book.pdfTotalPages} PDF pages · `
-                  : ''}
-                {draftResult.book.chapters.length} sections ·{' '}
-                {draftResult.book.totalWords.toLocaleString()} words
+                {draftResult.book.sourceType === 'pdf'
+                  ? `${draftResult.book.pdfTotalPages || 1} PDF ${
+                      (draftResult.book.pdfTotalPages || 1) === 1 ? 'page' : 'pages'
+                    } · Original layout preserved`
+                  : `${draftResult.book.chapters.length} sections · ${draftResult.book.totalWords.toLocaleString()} words`}
               </div>
             </div>
           </div>
@@ -256,50 +256,6 @@ export const ImportBookSheet: React.FC<ImportBookSheetProps> = ({
               ))}
             </div>
           </div>
-
-          {/* PDF Reader Mode Selector */}
-          {draftResult.book.sourceType === 'pdf' && (
-            <div className="p-3 rounded-2xl bg-[var(--bg-card-muted)] space-y-2">
-              <div className="text-[12.5px] font-bold">Default PDF View Mode</div>
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-card)]">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraftResult({
-                      ...draftResult,
-                      book: { ...draftResult.book, preferOriginalPdf: false },
-                    })
-                  }
-                  className={`py-2 rounded-lg text-[12.5px] font-semibold cursor-pointer ${
-                    !draftResult.book.preferOriginalPdf
-                      ? 'bg-[var(--accent-teal)] text-white'
-                      : 'text-[var(--text-secondary)]'
-                  }`}
-                >
-                  Reflow & Highlight
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraftResult({
-                      ...draftResult,
-                      book: { ...draftResult.book, preferOriginalPdf: true },
-                    })
-                  }
-                  className={`py-2 rounded-lg text-[12.5px] font-semibold cursor-pointer ${
-                    draftResult.book.preferOriginalPdf
-                      ? 'bg-[var(--accent-teal)] text-white'
-                      : 'text-[var(--text-secondary)]'
-                  }`}
-                >
-                  Original PDF Pages
-                </button>
-              </div>
-              <div className="text-[11px] text-[var(--text-tertiary)]">
-                You can switch between Reflow and Original PDF anytime inside the reader.
-              </div>
-            </div>
-          )}
 
           <div className="flex flex-col gap-2 pt-1">
             <button
@@ -445,7 +401,7 @@ export const ImportBookSheet: React.FC<ImportBookSheetProps> = ({
                     ))}
                   </div>
                   <p className="text-[12px] text-[var(--text-secondary)] text-center max-w-[280px] leading-relaxed">
-                    Auto-renders Page 1 cover art, saves reading progress, highlights & bookmarks 100% offline in iPhone storage.
+                    Displays PDFs natively with exact spacing and formatting intact, renders Page 1 cover art, & saves 100% offline.
                   </p>
                 </div>
               )}

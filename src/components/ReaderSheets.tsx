@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookBookmark,
   Check,
@@ -15,6 +15,7 @@ import {
   Trash,
   Waveform,
 } from '@phosphor-icons/react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type {
   Book,
   Bookmark,
@@ -25,6 +26,7 @@ import type {
 } from '../types';
 import { GlassSheet } from './LiquidGlass';
 import { analyzeBookXRay } from '../lib/parsers';
+import { extractCleanPdfPageText } from '../lib/pdfRenderer';
 import { ambience, SOUNDSCAPES, type SoundscapeId } from '../lib/ambience';
 
 /* -------------------------------------------------------------------------- */
@@ -37,6 +39,11 @@ interface AppearanceSheetProps {
   readerSettings: ReaderSettings;
   onChange: (next: ReaderSettings) => void;
   onOpenSpeedReader: () => void;
+  isPdf?: boolean;
+  pdfLayoutMode?: 'scroll' | 'page';
+  pdfZoom?: number;
+  onChangePdfLayout?: (mode: 'scroll' | 'page') => void;
+  onChangePdfZoom?: (zoom: number) => void;
 }
 
 const THEMES: { id: ReaderTheme; label: string; bg: string; fg: string }[] = [
@@ -61,17 +68,22 @@ export const ReaderAppearanceSheet: React.FC<AppearanceSheetProps> = ({
   readerSettings,
   onChange,
   onOpenSpeedReader,
+  isPdf = false,
+  pdfLayoutMode = 'scroll',
+  pdfZoom = 1,
+  onChangePdfLayout,
+  onChangePdfZoom,
 }) => {
   const update = (patch: Partial<ReaderSettings>) =>
     onChange({ ...readerSettings, ...patch });
 
   return (
-    <GlassSheet open={open} onClose={onClose} title="Themes & Reading Studio">
+    <GlassSheet open={open} onClose={onClose} title={isPdf ? 'PDF Display' : 'Themes & Reading Studio'}>
       <div className="space-y-5">
         {/* Themes */}
         <div>
           <div className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] mb-2">
-            Paper Theme
+            {isPdf ? 'Backdrop Theme' : 'Paper Theme'}
           </div>
           <div className="grid grid-cols-5 gap-2">
             {THEMES.map((t) => (
@@ -92,6 +104,76 @@ export const ReaderAppearanceSheet: React.FC<AppearanceSheetProps> = ({
             ))}
           </div>
         </div>
+
+        {isPdf ? (
+          <>
+            {/* PDF Page Layout */}
+            <div>
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] mb-2">
+                Page Layout
+              </div>
+              <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-[var(--bg-card-muted)]">
+                {(
+                  [
+                    { id: 'scroll', label: 'Continuous Scroll' },
+                    { id: 'page', label: 'Single Page' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangePdfLayout?.(opt.id)}
+                    className={`py-2.5 rounded-xl text-[13px] font-semibold cursor-pointer ${
+                      pdfLayoutMode === opt.id
+                        ? 'bg-[var(--bg-card)] text-[var(--accent-teal)] shadow-xs'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* PDF Zoom */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                  Zoom
+                </span>
+                <span className="text-[12.5px] font-bold text-[var(--accent-teal)] tabular-nums">
+                  {Math.round(pdfZoom * 100)}%
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                {[
+                  { label: 'Fit', val: 1 },
+                  { label: '125%', val: 1.25 },
+                  { label: '150%', val: 1.5 },
+                  { label: '200%', val: 2 },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => onChangePdfZoom?.(opt.val)}
+                    className={`py-2.5 rounded-xl text-[13px] font-semibold cursor-pointer ${
+                      Math.abs(pdfZoom - opt.val) < 0.05
+                        ? 'bg-[var(--accent-teal)] text-white shadow-xs'
+                        : 'bg-[var(--bg-card-muted)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-[var(--bg-card-muted)] text-[12px] text-[var(--text-secondary)] leading-relaxed">
+              Displaying original PDF pages with exact spacing, fonts, and formatting untouched.
+            </div>
+          </>
+        ) : (
+          <>
 
         {/* Font Size */}
         <div className="p-3.5 rounded-2xl bg-[var(--bg-card-muted)] flex items-center justify-between gap-3">
@@ -284,18 +366,23 @@ export const ReaderAppearanceSheet: React.FC<AppearanceSheetProps> = ({
           </div>
         </div>
 
-        {/* Hyper-Read RSVP Speed Reader CTA */}
-        <button
-          type="button"
-          onClick={() => {
-            onClose();
-            onOpenSpeedReader();
-          }}
-          className="w-full py-3.5 rounded-2xl bg-[var(--accent-teal)] text-white font-bold text-[15px] flex items-center justify-center gap-2 glass-press cursor-pointer shadow-md"
-        >
-          <Lightning size={18} weight="fill" />
-          Launch Hyper-Read Speed Reader
-        </button>
+        {/* Hyper-Read RSVP Speed Reader CTA (non-PDF) */}
+          </>
+        )}
+
+        {!isPdf && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenSpeedReader();
+            }}
+            className="w-full py-3.5 rounded-2xl bg-[var(--accent-teal)] text-white font-bold text-[15px] flex items-center justify-center gap-2 glass-press cursor-pointer shadow-md"
+          >
+            <Lightning size={18} weight="fill" />
+            Launch Hyper-Read Speed Reader
+          </button>
+        )}
       </div>
     </GlassSheet>
   );
@@ -310,6 +397,7 @@ interface TocXRaySheetProps {
   onClose: () => void;
   book: Book;
   currentChapterIndex: number;
+  currentPdfPage?: number;
   bookmarks: Bookmark[];
   highlights: Highlight[];
   wpm: number;
@@ -322,6 +410,7 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
   onClose,
   book,
   currentChapterIndex,
+  currentPdfPage,
   bookmarks,
   highlights,
   wpm,
@@ -329,23 +418,30 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
   onDeleteBookmark,
 }) => {
   const [tab, setTab] = useState<'toc' | 'bookmarks' | 'notes' | 'xray'>('toc');
+  const isPdf = book.sourceType === 'pdf';
 
   const xray = useMemo(
     () => (open && tab === 'xray' ? analyzeBookXRay(book, currentChapterIndex, wpm) : null),
     [open, tab, book, currentChapterIndex, wpm]
   );
 
+  const tabs = isPdf
+    ? ([
+        { id: 'toc', label: 'Outline', Icon: ListBullets },
+        { id: 'bookmarks', label: `Marks (${bookmarks.length})`, Icon: BookBookmark },
+        { id: 'notes', label: `Notes (${highlights.length})`, Icon: Check },
+      ] as const)
+    : ([
+        { id: 'toc', label: 'Chapters', Icon: ListBullets },
+        { id: 'bookmarks', label: `Marks (${bookmarks.length})`, Icon: BookBookmark },
+        { id: 'notes', label: `Notes (${highlights.length})`, Icon: Check },
+        { id: 'xray', label: 'X-Ray', Icon: Sparkle },
+      ] as const);
+
   return (
     <GlassSheet open={open} onClose={onClose} title={book.title}>
       <div className="flex gap-1 p-1 rounded-2xl bg-[var(--bg-card-muted)] mb-4">
-        {(
-          [
-            { id: 'toc', label: 'Chapters', Icon: ListBullets },
-            { id: 'bookmarks', label: `Marks (${bookmarks.length})`, Icon: BookBookmark },
-            { id: 'notes', label: `Notes (${highlights.length})`, Icon: Check },
-            { id: 'xray', label: 'X-Ray', Icon: Sparkle },
-          ] as const
-        ).map(({ id, label }) => (
+        {tabs.map(({ id, label }) => (
           <button
             key={id}
             type="button"
@@ -364,15 +460,19 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
       {tab === 'toc' && (
         <div className="divide-y divide-[var(--border-hairline)]">
           {book.chapters.map((ch, idx) => {
-            const active = idx === currentChapterIndex;
-            const words = ch.paragraphs.reduce((s, p) => s + p.split(/\s+/).length, 0);
+            const nextCh = book.chapters[idx + 1];
+            const active = isPdf && currentPdfPage
+              ? currentPdfPage >= (ch.pdfPageStart || 1) &&
+                (!nextCh?.pdfPageStart || currentPdfPage < nextCh.pdfPageStart)
+              : idx === currentChapterIndex;
+            const words = ch.paragraphs.reduce((s, p) => s + p.split(/\s+/).filter(Boolean).length, 0);
             const mins = Math.max(1, Math.round(words / Math.max(120, wpm)));
             return (
               <button
                 key={ch.id}
                 type="button"
                 onClick={() => {
-                  onJumpTo(idx, 0);
+                  onJumpTo(idx, 0, isPdf ? ch.pdfPageStart || 1 : undefined);
                   onClose();
                 }}
                 className={`w-full py-3 px-2 flex items-center justify-between text-left cursor-pointer ${
@@ -380,8 +480,8 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
                 }`}
               >
                 <span className="text-[14.5px] truncate pr-3">{ch.title}</span>
-                <span className="text-[12px] text-[var(--text-tertiary)] shrink-0">
-                  {mins}m
+                <span className="text-[12px] text-[var(--text-tertiary)] shrink-0 tabular-nums">
+                  {isPdf ? `p. ${ch.pdfPageStart || 1}` : `${mins}m`}
                 </span>
               </button>
             );
@@ -442,7 +542,7 @@ export const ReaderTocXRaySheet: React.FC<TocXRaySheetProps> = ({
                 key={h.id}
                 type="button"
                 onClick={() => {
-                  onJumpTo(h.chapterIndex, h.paragraphIndex);
+                  onJumpTo(h.chapterIndex, h.paragraphIndex, h.pdfPage);
                   onClose();
                 }}
                 className="w-full p-3.5 rounded-2xl bg-[var(--bg-card-muted)] text-left cursor-pointer"
@@ -733,18 +833,78 @@ interface InBookSearchSheetProps {
   open: boolean;
   onClose: () => void;
   book: Book;
-  onJumpTo: (chapterIndex: number, paragraphIndex: number) => void;
+  pdfDoc?: PDFDocumentProxy | null;
+  onJumpTo: (chapterIndex: number, paragraphIndex: number, pdfPage?: number) => void;
 }
 
 export const ReaderSearchSheet: React.FC<InBookSearchSheetProps> = ({
   open,
   onClose,
   book,
+  pdfDoc,
   onJumpTo,
 }) => {
   const [query, setQuery] = useState('');
+  const [pdfMatches, setPdfMatches] = useState<{ pageNumber: number; snippet: string }[]>([]);
+  const [searchingPdf, setSearchingPdf] = useState(false);
+  const pageTextCacheRef = useRef<Map<number, string>>(new Map());
+  const isPdf = book.sourceType === 'pdf';
+
+  useEffect(() => {
+    pageTextCacheRef.current.clear();
+    setPdfMatches([]);
+  }, [book.id, pdfDoc]);
+
+  useEffect(() => {
+    if (!open || !isPdf || !pdfDoc) return;
+    const q = query.trim().toLowerCase();
+    if (q.length < 2) {
+      setPdfMatches([]);
+      setSearchingPdf(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingPdf(true);
+    const timer = window.setTimeout(async () => {
+      const results: { pageNumber: number; snippet: string }[] = [];
+      for (let p = 1; p <= pdfDoc.numPages; p++) {
+        if (cancelled) return;
+        let text = pageTextCacheRef.current.get(p);
+        if (text === undefined) {
+          try {
+            const page = await pdfDoc.getPage(p);
+            text = await extractCleanPdfPageText(page);
+            pageTextCacheRef.current.set(p, text);
+          } catch {
+            text = '';
+          }
+        }
+        const idx = text.toLowerCase().indexOf(q);
+        if (idx !== -1) {
+          const s = Math.max(0, idx - 32);
+          const e = Math.min(text.length, idx + q.length + 76);
+          results.push({
+            pageNumber: p,
+            snippet: (s > 0 ? '…' : '') + text.slice(s, e) + (e < text.length ? '…' : ''),
+          });
+          if (results.length >= 40) break;
+        }
+      }
+      if (!cancelled) {
+        setPdfMatches(results);
+        setSearchingPdf(false);
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, isPdf, pdfDoc, query]);
 
   const matches = useMemo(() => {
+    if (isPdf) return [];
     const q = query.trim().toLowerCase();
     if (q.length < 2) return [];
     const list: { ci: number; pi: number; title: string; snippet: string }[] = [];
@@ -767,10 +927,10 @@ export const ReaderSearchSheet: React.FC<InBookSearchSheetProps> = ({
       }
     }
     return list;
-  }, [query, book]);
+  }, [query, book, isPdf]);
 
   return (
-    <GlassSheet open={open} onClose={onClose} title="Search in Book">
+    <GlassSheet open={open} onClose={onClose} title={isPdf ? 'Search in PDF' : 'Search in Book'}>
       <div className="space-y-3">
         <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-[var(--bg-card-muted)] border border-[var(--border-hairline)]">
           <MagnifyingGlass size={18} className="text-[var(--text-secondary)]" />
@@ -785,25 +945,58 @@ export const ReaderSearchSheet: React.FC<InBookSearchSheetProps> = ({
         </div>
 
         <div className="space-y-2">
-          {query.trim().length >= 2 && matches.length === 0 && (
-            <div className="py-8 text-center text-[13.5px] text-[var(--text-secondary)]">
-              No passages match “{query}”.
-            </div>
+          {isPdf ? (
+            <>
+              {searchingPdf && (
+                <div className="py-6 text-center text-[13px] text-[var(--text-secondary)]">
+                  Searching PDF pages…
+                </div>
+              )}
+              {!searchingPdf && query.trim().length >= 2 && pdfMatches.length === 0 && (
+                <div className="py-8 text-center text-[13.5px] text-[var(--text-secondary)]">
+                  No pages match “{query}”.
+                </div>
+              )}
+              {pdfMatches.map((m, idx) => (
+                <button
+                  key={`pdf-match-${m.pageNumber}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    onJumpTo(0, 0, m.pageNumber);
+                    onClose();
+                  }}
+                  className="w-full p-3 rounded-2xl bg-[var(--bg-card-muted)] text-left cursor-pointer"
+                >
+                  <div className="text-[12px] font-bold text-[var(--accent-teal)]">
+                    Page {m.pageNumber}
+                  </div>
+                  <div className="text-[13.5px] mt-0.5 leading-snug">{m.snippet}</div>
+                </button>
+              ))}
+            </>
+          ) : (
+            <>
+              {query.trim().length >= 2 && matches.length === 0 && (
+                <div className="py-8 text-center text-[13.5px] text-[var(--text-secondary)]">
+                  No passages match “{query}”.
+                </div>
+              )}
+              {matches.map((m, idx) => (
+                <button
+                  key={`${m.ci}-${m.pi}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    onJumpTo(m.ci, m.pi);
+                    onClose();
+                  }}
+                  className="w-full p-3 rounded-2xl bg-[var(--bg-card-muted)] text-left cursor-pointer"
+                >
+                  <div className="text-[12px] font-bold text-[var(--accent-teal)]">{m.title}</div>
+                  <div className="text-[13.5px] mt-0.5 leading-snug">{m.snippet}</div>
+                </button>
+              ))}
+            </>
           )}
-          {matches.map((m, idx) => (
-            <button
-              key={`${m.ci}-${m.pi}-${idx}`}
-              type="button"
-              onClick={() => {
-                onJumpTo(m.ci, m.pi);
-                onClose();
-              }}
-              className="w-full p-3 rounded-2xl bg-[var(--bg-card-muted)] text-left cursor-pointer"
-            >
-              <div className="text-[12px] font-bold text-[var(--accent-teal)]">{m.title}</div>
-              <div className="text-[13.5px] mt-0.5 leading-snug">{m.snippet}</div>
-            </button>
-          ))}
         </div>
       </div>
     </GlassSheet>

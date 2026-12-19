@@ -9,7 +9,7 @@ interface SearchOverlayProps {
   books: Book[];
   highlights: Highlight[];
   vocab: VocabItem[];
-  onOpenBookAt: (book: Book, chapterIndex?: number, paragraphIndex?: number) => void;
+  onOpenBookAt: (book: Book, chapterIndex?: number, paragraphIndex?: number, pdfPage?: number) => void;
 }
 
 interface TextMatch {
@@ -220,7 +220,7 @@ export const SearchOverlay: React.FC<SearchOverlayProps> = ({
                           type="button"
                           onClick={() => {
                             onClose();
-                            onOpenBookAt(bk, h.chapterIndex, h.paragraphIndex);
+                            onOpenBookAt(bk, h.chapterIndex, h.paragraphIndex, h.pdfPage);
                           }}
                           className="w-full p-3.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-left cursor-pointer"
                         >

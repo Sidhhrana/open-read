@@ -67,6 +67,7 @@ export function App() {
     bookId: string;
     chapterIndex?: number;
     paragraphIndex?: number;
+    pdfPage?: number;
   } | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -159,7 +160,7 @@ export function App() {
     : null;
 
   const openBook = useCallback(
-    async (book: Book, chapterIndex?: number, paragraphIndex?: number) => {
+    async (book: Book, chapterIndex?: number, paragraphIndex?: number, pdfPage?: number) => {
       const updated: Book = { ...book, lastOpenedAt: Date.now() };
       setBooks((prev) => prev.map((b) => (b.id === book.id ? updated : b)));
       saveBook(updated).catch(() => {});
@@ -167,6 +168,7 @@ export function App() {
         bookId: book.id,
         chapterIndex: chapterIndex ?? book.currentChapterIndex,
         paragraphIndex: paragraphIndex ?? book.currentParagraphIndex,
+        pdfPage: pdfPage ?? book.currentPdfPage,
       });
     },
     []
@@ -179,7 +181,7 @@ export function App() {
       paragraphIndex: number,
       progress: number,
       finished?: boolean,
-      extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean }
+      extra?: { currentPdfPage?: number; preferOriginalPdf?: boolean; pdfLayoutMode?: 'scroll' | 'page' }
     ) => {
       setBooks((prev) => {
         let changed: Book | null = null;
@@ -196,6 +198,7 @@ export function App() {
             lastOpenedAt: Date.now(),
             currentPdfPage: extra?.currentPdfPage ?? b.currentPdfPage,
             preferOriginalPdf: extra?.preferOriginalPdf ?? b.preferOriginalPdf,
+            pdfLayoutMode: extra?.pdfLayoutMode ?? b.pdfLayoutMode,
           };
           return changed;
         });
@@ -364,7 +367,7 @@ export function App() {
           highlights={highlights}
           vocab={vocab}
           initialMode={notesSubMode}
-          onJumpToHighlight={(b, hl) => openBook(b, hl.chapterIndex, hl.paragraphIndex)}
+          onJumpToHighlight={(b, hl) => openBook(b, hl.chapterIndex, hl.paragraphIndex, hl.pdfPage)}
           onSaveHighlight={handleSaveHighlight}
           onDeleteHighlight={handleDeleteHighlight}
           onShareHighlight={(b, hl) =>
@@ -393,6 +396,7 @@ export function App() {
           book={activeReaderBook}
           initialChapterIndex={readerState?.chapterIndex}
           initialParagraphIndex={readerState?.paragraphIndex}
+          initialPdfPage={readerState?.pdfPage}
           readerSettings={settings.reader}
           wpm={stats.wordsPerMinute}
           highlights={highlights}
@@ -430,7 +434,7 @@ export function App() {
         books={books}
         highlights={highlights}
         vocab={vocab}
-        onOpenBookAt={(bk, ci, pi) => openBook(bk, ci, pi)}
+        onOpenBookAt={(bk, ci, pi, pdfPage) => openBook(bk, ci, pi, pdfPage)}
       />
 
       <SettingsModal

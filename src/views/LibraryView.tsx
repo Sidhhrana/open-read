@@ -288,7 +288,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       </span>
                       {showProgressBar && (
                         <span className="text-[11px] font-semibold text-[var(--accent-teal)] shrink-0 tabular-nums">
-                          {book.sourceType === 'pdf' && book.pdfTotalPages && book.preferOriginalPdf
+                          {book.sourceType === 'pdf' && book.pdfTotalPages
                             ? `p.${book.currentPdfPage || 1}/${book.pdfTotalPages}`
                             : `${pct}%`}
                         </span>
@@ -407,8 +407,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         {activeBookMenu && (
           <div className="space-y-3">
             <div className="text-[13px] text-[var(--text-secondary)]">
-              {activeBookMenu.author} · {activeBookMenu.chapters.length} sections ·{' '}
-              {activeBookMenu.totalWords.toLocaleString()} words
+              {activeBookMenu.sourceType === 'pdf'
+                ? `${activeBookMenu.author} · ${activeBookMenu.pdfTotalPages || 1} PDF ${
+                    (activeBookMenu.pdfTotalPages || 1) === 1 ? 'page' : 'pages'
+                  }`
+                : `${activeBookMenu.author} · ${activeBookMenu.chapters.length} sections · ${activeBookMenu.totalWords.toLocaleString()} words`}
             </div>
 
             {activeBookMenu.pdfThumbnail && (

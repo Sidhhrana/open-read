@@ -30,6 +30,7 @@ export interface Book {
   pdfTotalPages?: number;
   currentPdfPage?: number;
   preferOriginalPdf?: boolean;
+  pdfLayoutMode?: 'scroll' | 'page';
   totalWords: number;
   chapters: Chapter[];
   addedAt: number;
@@ -55,6 +56,7 @@ export interface Highlight {
   note?: string;
   color: HighlightColor;
   pageLabel: string;
+  pdfPage?: number;
   createdAt: number;
 }
 
