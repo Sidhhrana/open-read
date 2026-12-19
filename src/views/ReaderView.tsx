@@ -1088,9 +1088,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       stopAudiobook(false);
       return;
     }
-    if (audiobookRef.current.engine !== 'device') {
-      kittenClient.unlockAudio();
-    }
     if (pausedLocRef.current) {
       const p = pausedLocRef.current;
       if (pdfOriginalMode ? p.pdfPage === pdfPage : p.ci === chapterIndex) {
@@ -1170,8 +1167,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const handlePreviewVoice = useCallback(
     async (voiceKey: string) => {
-      kittenClient.unlockAudio();
       stopAudiobook(false);
+      kittenClient.unlockAudio();
 
       const ab = audiobookRef.current;
       const modelId = ab.engine === 'device' ? 'kitten-nano' : ab.engine;

@@ -14,6 +14,16 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     }
     hadController = true;
   });
+  const checkUpdate = () => {
+    navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => reg?.update())
+      .catch(() => {});
+  };
+  window.addEventListener('load', checkUpdate);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkUpdate();
+  });
 }
 
 createRoot(document.getElementById('root')!).render(

@@ -3,6 +3,7 @@ import { KITTEN_MODELS, resolveVoiceForEngine } from './kittenVoices';
 import type { SentenceSpan } from './sentences';
 
 export const KITTEN_SAMPLE_RATE = 24000;
+export const OUTPUT_SAMPLE_RATE = 48000;
 const CACHE_NAME = 'open-read-kittentts-v2';
 
 export interface LoadProgressEvent {
@@ -92,10 +93,28 @@ export async function getCachedKittenModels(): Promise<Record<'kitten-nano' | 'k
 }
 
 /**
- * Encodes a 24kHz mono Float32Array into a standard 16-bit PCM WAV Blob.
+ * Upsamples 24kHz PCM to universal 48kHz with linear interpolation for hardware/WebKit compatibility.
+ */
+export function upsampleTo48k(samples: Float32Array): Float32Array {
+  if (samples.length === 0) return samples;
+  const out = new Float32Array(samples.length * 2);
+  const last = samples.length - 1;
+  for (let i = 0; i < samples.length; i++) {
+    const cur = samples[i];
+    const next = i < last ? samples[i + 1] : cur;
+    out[i * 2] = cur;
+    out[i * 2 + 1] = 0.5 * (cur + next);
+  }
+  return out;
+}
+
+/**
+ * Encodes mono Float32Array PCM into a standard 16-bit PCM WAV Blob (upsampling 24kHz -> 48kHz).
  */
 export function encodeWavBlob(samples: Float32Array, sampleRate = KITTEN_SAMPLE_RATE): Blob {
-  const numSamples = samples.length;
+  const pcm = sampleRate === KITTEN_SAMPLE_RATE ? upsampleTo48k(samples) : samples;
+  const outRate = sampleRate === KITTEN_SAMPLE_RATE ? OUTPUT_SAMPLE_RATE : sampleRate;
+  const numSamples = pcm.length;
   const buffer = new ArrayBuffer(44 + numSamples * 2);
   const view = new DataView(buffer);
 
@@ -112,8 +131,8 @@ export function encodeWavBlob(samples: Float32Array, sampleRate = KITTEN_SAMPLE_
   view.setUint32(16, 16, true); // PCM chunk size
   view.setUint16(20, 1, true); // PCM format
   view.setUint16(22, 1, true); // mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint32(24, outRate, true);
+  view.setUint32(28, outRate * 2, true); // byte rate
   view.setUint16(32, 2, true); // block align
   view.setUint16(34, 16, true); // bits per sample
   writeAscii(36, 'data');
@@ -121,7 +140,7 @@ export function encodeWavBlob(samples: Float32Array, sampleRate = KITTEN_SAMPLE_
 
   let offset = 44;
   for (let i = 0; i < numSamples; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const clamped = Math.max(-1, Math.min(1, pcm[i]));
     view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
     offset += 2;
   }
@@ -344,13 +363,18 @@ class KittenTtsClient {
     if (audio && !this.activePlayResolve) {
       try {
         if (!this.silentUnlockUrl) {
-          // 15ms silent valid RIFF WAV to claim playback focus & unlock HTMLAudioElement
-          const silentBlob = encodeWavBlob(new Float32Array(360), KITTEN_SAMPLE_RATE);
+          // 100ms silent valid 48kHz RIFF WAV looped during async download/synth to keep iOS MediaPlayback alive
+          const silentBlob = encodeWavBlob(new Float32Array(2400), KITTEN_SAMPLE_RATE);
           this.silentUnlockUrl = URL.createObjectURL(silentBlob);
         }
+        audio.setAttribute('data-playback-status', 'unlocking');
+        audio.loop = true;
         audio.muted = false;
         audio.volume = 1;
+        audio.playbackRate = 1;
+        audio.defaultPlaybackRate = 1;
         audio.src = this.silentUnlockUrl;
+        audio.load();
         const p = audio.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
@@ -442,7 +466,9 @@ class KittenTtsClient {
       try {
         this.audioEl.onended = null;
         this.audioEl.onerror = null;
+        this.audioEl.loop = false;
         this.audioEl.pause();
+        this.audioEl.setAttribute('data-playback-status', 'paused');
       } catch {
         // ignore
       }
@@ -502,11 +528,20 @@ class KittenTtsClient {
       const stopDone = () => finish(true);
       this.activePlayResolve = stopDone;
 
-      audio.onended = () => finish(true);
+      audio.onended = () => {
+        audio.setAttribute('data-playback-status', 'ended-wav');
+        finish(true);
+      };
       audio.onerror = () => finish(false);
+      audio.loop = false;
       audio.muted = false;
       audio.volume = 1;
+      audio.playbackRate = 1;
+      audio.defaultPlaybackRate = 1;
       audio.src = blobUrl;
+      audio.setAttribute('data-playback-status', 'playing-wav');
+      audio.setAttribute('data-wav-bytes', String(wavBlob.size));
+      audio.load();
       if (prevUrl) URL.revokeObjectURL(prevUrl);
 
       const playPromise = audio.play();
@@ -559,6 +594,7 @@ class KittenTtsClient {
     source.connect(gain);
     gain.connect(ctx.destination);
     this.activeSource = source;
+    this.audioEl?.setAttribute('data-playback-status', 'fallback-webaudio');
 
     return new Promise<void>((resolve) => {
       this.activePlayResolve = resolve;
